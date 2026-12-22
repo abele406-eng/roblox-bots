@@ -1,0 +1,19 @@
+# One-time test: click "Run workflow" to send a test message to each channel.
+name: Test Discord Alerts
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send test messages
+        env:
+          NEW_HOOK: ${{ secrets.NEW_ITEMS_WEBHOOK }}
+          LIM_HOOK: ${{ secrets.LIMITED_WEBHOOK }}
+        run: |
+          curl -fsS -H "Content-Type: application/json" -d '{"username":"Roblox New Items","content":"Test: the new-items bot can post here."}' "$NEW_HOOK"
+          echo "New items channel: OK"
+          curl -fsS -H "Content-Type: application/json" -d '{"username":"Roblox Limited Alerts","content":"Test: the limited bot can post here."}' "$LIM_HOOK"
+          echo "Limiteds channel: OK"

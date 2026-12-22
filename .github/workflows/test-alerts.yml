@@ -13,7 +13,24 @@ jobs:
           NEW_HOOK: ${{ secrets.NEW_ITEMS_WEBHOOK }}
           LIM_HOOK: ${{ secrets.LIMITED_WEBHOOK }}
         run: |
-          curl -fsS -H "Content-Type: application/json" -d '{"username":"Roblox New Items","content":"Test: the new-items bot can post here."}' "$NEW_HOOK"
-          echo "New items channel: OK"
-          curl -fsS -H "Content-Type: application/json" -d '{"username":"Roblox Limited Alerts","content":"Test: the limited bot can post here."}' "$LIM_HOOK"
-          echo "Limiteds channel: OK"
+          check() {
+            name="$1"; hook="$2"; msg="$3"
+            if [ -z "$hook" ]; then echo "$name: FAIL - secret is empty or missing"; return 1; fi
+            case "$hook" in
+              *" "*|*"*|*"'"*) echo "$name: FAIL - secret has a space or quote marks in it"; return 1;;
+            esac
+            case "$hook" in
+              https://discord.com/api/webhooks/*|https://discordapp.com/api/webhooks/*) ;;
+              *) echo "$name: FAIL - secret does not start with https://discord.com/api/webhooks/"; return 1;;
+            esac
+            if [ "$(printf '%s' "$hook" | wc -l)" -gt 0 ]; then echo "$name: FAIL - secret has more than one line"; return 1; fi
+            if curl -fsS -o /dev/null -H "Content-Type: application/json" -d "{\"content\":\"$msg\"}" "$hook"; then
+              echo "$name: OK - test message sent"
+            else
+              echo "$name: FAIL - Discord rejected it (webhook may be deleted or wrong)"; return 1
+            fi
+          }
+          ok=0
+          check "NEW_ITEMS_WEBHOOK" "$NEW_HOOK" "Test: the new-items bot can post here." || ok=1
+          check "LIMITED_WEBHOOK" "$LIM_HOOK" "Test: the limited bot can post here." || ok=1
+          exit $ok

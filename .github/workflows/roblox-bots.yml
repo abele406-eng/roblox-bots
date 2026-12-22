@@ -1,0 +1,49 @@
+# Put this file in your repo at:  .github/workflows/roblox-bots.yml
+name: Roblox Bots
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"   # every 5 minutes (GitHub may run it a few minutes late)
+  workflow_dispatch:         # adds a "Run workflow" button for testing
+
+permissions:
+  contents: write            # lets the bots save their memory files
+
+concurrency:
+  group: roblox-bots         # never run two copies at once
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: New items bot
+        env:
+          WEBHOOK_URL: ${{ secrets.NEW_ITEMS_WEBHOOK }}
+          RUN_ONCE: "1"
+        run: python roblox_new_items_bot.py
+
+      - name: Limited bot
+        env:
+          WEBHOOK_URL: ${{ secrets.LIMITED_WEBHOOK }}
+          RUN_ONCE: "1"
+        run: python roblox_limited_bot.py
+
+      - name: Save what the bots remember
+        run: |
+          git config user.name "roblox-bots"
+          git config user.email "roblox-bots@users.noreply.github.com"
+          git add seen_new_items.json seen_limited_status.json 2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "Nothing new to save."
+          else
+            git commit -m "Update seen items"
+            git push
+          fi

@@ -52,6 +52,20 @@ def http_json(url, data=None):
         return json.loads(raw) if raw else None
 
 
+def get_with_retry(url):
+    """Ask Roblox, and if it says 'slow down' (429), wait and try again."""
+    for attempt in range(4):
+        try:
+            return http_json(url)
+        except urllib.error.HTTPError as e:
+            if e.code == 429 and attempt < 3:
+                wait = 15 * (attempt + 1)
+                print(f"Roblox says slow down, trying again in {wait}s...")
+                time.sleep(wait)
+                continue
+            raise
+
+
 def key(item):
     return f"{item.get('itemType', 'Asset')}:{item['id']}"
 
@@ -132,7 +146,7 @@ def send_alert(item, was_known):
 def fetch_items(url_index):
     while True:
         try:
-            data = http_json(SEARCH_URLS[url_index])
+            data = get_with_retry(SEARCH_URLS[url_index])
             break
         except urllib.error.HTTPError as e:
             if e.code == 400 and url_index + 1 < len(SEARCH_URLS):

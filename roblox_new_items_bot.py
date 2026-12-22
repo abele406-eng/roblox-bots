@@ -19,7 +19,7 @@ import urllib.request
 
 # ===================== SETTINGS =====================
 # On GitHub this comes from a secret; on your PC you can paste it here.
-WEBHOOK_URL = os.environ.get("WEBHOOK_URL") or "PASTE_YOUR_DISCORD_WEBHOOK_URL_HERE"
+WEBHOOK_URL = (os.environ.get("WEBHOOK_URL") or "PASTE_YOUR_DISCORD_WEBHOOK_URL_HERE").strip()
 # RUN_ONCE=1 means "check one time and exit" (used by GitHub Actions).
 RUN_ONCE = os.environ.get("RUN_ONCE") == "1"
 CHECK_EVERY_SECONDS = 45   # don't go much lower or Roblox will rate-limit you

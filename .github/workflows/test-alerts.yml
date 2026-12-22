@@ -21,7 +21,7 @@ jobs:
               ("LIMITED_WEBHOOK", "LIM_HOOK", "Test: the limited bot can post here."),
           ]
           for name, var, msg in checks:
-              h = os.environ.get(var, "")
+              h = os.environ.get(var, "").strip()  # same trimming the bots do
               problem = None
               if not h:
                   problem = "secret is empty or missing"

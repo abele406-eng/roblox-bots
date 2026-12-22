@@ -36,6 +36,12 @@ jobs:
           RUN_ONCE: "1"
         run: python roblox_limited_bot.py
 
+      - name: Spawn effect watcher
+        env:
+          WEBHOOK_URL: ${{ secrets.NEW_ITEMS_WEBHOOK }}
+          RUN_ONCE: "1"
+        run: python spawn_effect_watch_bot.py
+
       - name: Save what the bots remember
         run: |
           git config user.name "roblox-bots"

@@ -13,24 +13,34 @@ jobs:
           NEW_HOOK: ${{ secrets.NEW_ITEMS_WEBHOOK }}
           LIM_HOOK: ${{ secrets.LIMITED_WEBHOOK }}
         run: |
-          check() {
-            name="$1"; hook="$2"; msg="$3"
-            if [ -z "$hook" ]; then echo "$name: FAIL - secret is empty or missing"; return 1; fi
-            case "$hook" in
-              *" "*|*"*|*"'"*) echo "$name: FAIL - secret has a space or quote marks in it"; return 1;;
-            esac
-            case "$hook" in
-              https://discord.com/api/webhooks/*|https://discordapp.com/api/webhooks/*) ;;
-              *) echo "$name: FAIL - secret does not start with https://discord.com/api/webhooks/"; return 1;;
-            esac
-            if [ "$(printf '%s' "$hook" | wc -l)" -gt 0 ]; then echo "$name: FAIL - secret has more than one line"; return 1; fi
-            if curl -fsS -o /dev/null -H "Content-Type: application/json" -d "{\"content\":\"$msg\"}" "$hook"; then
-              echo "$name: OK - test message sent"
-            else
-              echo "$name: FAIL - Discord rejected it (webhook may be deleted or wrong)"; return 1
-            fi
-          }
-          ok=0
-          check "NEW_ITEMS_WEBHOOK" "$NEW_HOOK" "Test: the new-items bot can post here." || ok=1
-          check "LIMITED_WEBHOOK" "$LIM_HOOK" "Test: the limited bot can post here." || ok=1
-          exit $ok
+          python3 - <<'PY'
+          import os, json, urllib.request, sys
+          bad = 0
+          checks = [
+              ("NEW_ITEMS_WEBHOOK", "NEW_HOOK", "Test: the new-items bot can post here."),
+              ("LIMITED_WEBHOOK", "LIM_HOOK", "Test: the limited bot can post here."),
+          ]
+          for name, var, msg in checks:
+              h = os.environ.get(var, "")
+              problem = None
+              if not h:
+                  problem = "secret is empty or missing"
+              elif h != h.strip():
+                  problem = "secret has extra spaces or a line break at the start or end"
+              elif any(c in h for c in [" ", chr(34), chr(39), chr(10), "<", ">"]):
+                  problem = "secret has spaces, quote marks or line breaks in it"
+              elif not h.startswith(("https://discord.com/api/webhooks/", "https://discordapp.com/api/webhooks/")):
+                  problem = "secret does not start with https://discord.com/api/webhooks/"
+              if problem is None:
+                  try:
+                      req = urllib.request.Request(h, data=json.dumps({"content": msg}).encode(),
+                                                   headers={"Content-Type": "application/json", "User-Agent": "roblox-bots-test"})
+                      urllib.request.urlopen(req, timeout=20)
+                      print(f"{name}: OK - test message sent")
+                      continue
+                  except Exception as e:
+                      problem = "Discord rejected it (" + str(getattr(e, "code", type(e).__name__)) + ") - webhook may be deleted or wrong"
+              print(f"{name}: FAIL - {problem}")
+              bad = 1
+          sys.exit(bad)
+          PY

@@ -1,0 +1,596 @@
+"""
+Roblox Watcher - runs all 3 Discord bots on one always-on server.
+
+  BOT 1  New items      -> NEW_ITEMS_WEBHOOK
+         * any new item uploaded by Roblox (on sale OR offsale)
+         * any Roblox-made offsale item that comes back ON SALE, however old
+  BOT 2  Limiteds       -> LIMITED_WEBHOOK
+         * any Roblox-made item that becomes Limited / Limited U / Collectible,
+           including old offsale items
+  BOT 3  Spawn effects  -> SPAWN_WEBHOOK (falls back to NEW_ITEMS_WEBHOOK)
+         * checks Roblox's official DevForum announcements every hour
+         * big alert if creators/UGC can upload spawn effects
+         * otherwise posts "no announcement yet"
+
+How it finds old items: a slow background "discovery" search keeps a list of
+every Roblox-made item it can find, and a "status check" re-reads those items
+120 at a time, so it notices when any of them goes on sale or turns limited.
+Fast feeds (newest uploads, Rolimons' limited list, today's top sellers) are
+checked every minute so the big stuff is caught quickly.
+
+Settings come from environment variables (see roblox-bots.env).
+"""
+
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+# --------------------------------------------------------------------------
+# Settings
+# --------------------------------------------------------------------------
+NEW_ITEMS_WEBHOOK = (os.environ.get("NEW_ITEMS_WEBHOOK") or "").strip()
+LIMITED_WEBHOOK = (os.environ.get("LIMITED_WEBHOOK") or "").strip()
+SPAWN_WEBHOOK = (os.environ.get("SPAWN_WEBHOOK") or "").strip() or NEW_ITEMS_WEBHOOK
+STATE_FILE = os.environ.get("STATE_FILE", "watcher_state.json")
+LOOP_SECONDS = int(os.environ.get("LOOP_SECONDS", "60"))
+SPAWN_EVERY_MINUTES = int(os.environ.get("SPAWN_EVERY_MINUTES", "60"))
+PING_LIMITED = os.environ.get("PING_LIMITED", "@everyone")
+PING_BACK_ON_SALE = os.environ.get("PING_BACK_ON_SALE", "@everyone")
+PING_NEW_ITEM = os.environ.get("PING_NEW_ITEM", "")
+PING_SPAWN_BIG = os.environ.get("PING_SPAWN_BIG", "@everyone")
+ROBLOX_GAP = float(os.environ.get("ROBLOX_GAP", "1.5"))  # seconds between Roblox requests
+
+ROBLOX_ID = 1
+LIMITED_TAGS = {"Limited", "LimitedUnique", "Collectible"}
+NEW_ITEM_MAX_AGE_DAYS = 7
+CATALOG = "https://catalog.roblox.com"
+HEADERS = {"User-Agent": "Mozilla/5.0 (RobloxWatcher; personal Discord alerts)",
+           "Accept": "application/json"}
+
+NEWEST_FEED = (CATALOG + "/v1/search/items/details?Category=1&CreatorType=User"
+               "&CreatorTargetId=1&SortType=3&SortAggregation=5&Limit=30&IncludeNotForSale=true")
+TOP_SELLERS_FEED = (CATALOG + "/v1/search/items/details?Category=1&CreatorType=User"
+                    "&CreatorTargetId=1&SortType=2&SortAggregation=1&MinPrice=1&Limit=30")
+ROLIMONS_URL = "https://www.rolimons.com/itemapi/itemdetails"
+ANNOUNCEMENTS_URL = "https://devforum.roblox.com/c/updates/announcements/36.json"
+TOPIC_URL = "https://devforum.roblox.com/t/{id}.json"
+
+SPAWN_WORDS = re.compile(r"spawn[\s-]*effects?", re.I)
+CREATOR_WORDS = re.compile(
+    r"\b(ugc|creators? can|available to (all )?creators|upload(ing)?|publish(ing)?|"
+    r"create and sell|sell your own|marketplace creators?|avatar creators?)\b", re.I)
+
+
+def build_sweep_queries():
+    cats = ["Category=1", "Category=11", "Category=3", "Category=12"]
+    cats += [f"Category=11&Subcategory={s}" for s in (9, 19, 20, 21, 22, 23, 24, 25, 26)]
+    sorts = ["SortType=0", "SortType=1&SortAggregation=5", "SortType=2&SortAggregation=5",
+             "SortType=3", "SortType=4", "SortType=5"]
+    return [f"{c}&{s}" for c in cats for s in sorts]
+
+
+SWEEP_QUERIES = build_sweep_queries()
+
+
+def log(msg):
+    print(time.strftime("[%Y-%m-%d %H:%M:%S] ") + msg, flush=True)
+
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+# --------------------------------------------------------------------------
+# HTTP helpers
+# --------------------------------------------------------------------------
+class Http:
+    def __init__(self):
+        self.last = {}
+        self.csrf = None
+
+    def _wait(self, host, gap):
+        t = self.last.get(host, 0)
+        d = time.time() - t
+        if d < gap:
+            time.sleep(gap - d)
+        self.last[host] = time.time()
+
+    def request(self, url, data=None, headers=None, gap=ROBLOX_GAP, tries=4):
+        host = urllib.parse.urlparse(url).netloc
+        h = dict(HEADERS)
+        if headers:
+            h.update(headers)
+        body = None
+        if data is not None:
+            body = json.dumps(data).encode()
+            h["Content-Type"] = "application/json"
+        for attempt in range(tries):
+            self._wait(host, gap)
+            req = urllib.request.Request(url, data=body, headers=h)
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    raw = r.read()
+                    return json.loads(raw) if raw else None
+            except urllib.error.HTTPError as e:
+                if e.code == 429 or e.code >= 500:
+                    wait = 10 * (2 ** attempt)
+                    log(f"{host} said {e.code}, waiting {wait}s")
+                    time.sleep(wait)
+                    continue
+                raise
+            except (urllib.error.URLError, TimeoutError) as e:
+                log(f"{host} network error: {e}")
+                time.sleep(5 * (attempt + 1))
+        raise RuntimeError(f"gave up on {url}")
+
+    def get(self, url, **kw):
+        return self.request(url, **kw)
+
+    def catalog_details(self, keys):
+        """keys like 'Asset:123' / 'Bundle:45' -> list of detail dicts (max 120)."""
+        items = []
+        for k in keys:
+            t, i = k.split(":")
+            items.append({"itemType": t, "id": int(i)})
+        url = CATALOG + "/v1/catalog/items/details"
+        for _ in range(3):
+            hdr = {"x-csrf-token": self.csrf} if self.csrf else {}
+            try:
+                res = self.request(url, data={"items": items}, headers=hdr)
+                return (res or {}).get("data") or []
+            except urllib.error.HTTPError as e:
+                if e.code == 403 and e.headers.get("x-csrf-token"):
+                    self.csrf = e.headers.get("x-csrf-token")
+                    continue
+                raise
+        return []
+
+
+HTTP = Http()
+
+
+# --------------------------------------------------------------------------
+# Discord
+# --------------------------------------------------------------------------
+def thumbnail_for(key):
+    try:
+        t, i = key.split(":")
+        if t == "Bundle":
+            url = f"https://thumbnails.roblox.com/v1/bundles/thumbnails?bundleIds={i}&size=420x420&format=Png"
+        else:
+            url = f"https://thumbnails.roblox.com/v1/assets?assetIds={i}&size=420x420&format=Png"
+        data = (HTTP.get(url, gap=0.5, tries=2) or {}).get("data") or []
+        return data[0].get("imageUrl") if data else None
+    except Exception:
+        return None
+
+
+def send_discord(webhook, payload):
+    if not webhook:
+        return
+    payload.setdefault("allowed_mentions", {"parse": ["everyone", "roles", "users"]})
+    body = json.dumps(payload).encode()
+    for _ in range(5):
+        req = urllib.request.Request(webhook, data=body, headers={
+            "Content-Type": "application/json", "User-Agent": "RobloxWatcher"})
+        try:
+            urllib.request.urlopen(req, timeout=20).read()
+            time.sleep(1.2)  # stay under Discord's rate limit
+            return
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                try:
+                    wait = float(json.loads(e.read() or b"{}").get("retry_after", 2))
+                except Exception:
+                    wait = 2
+                time.sleep(wait + 0.5)
+                continue
+            log(f"Discord error {e.code}")
+            return
+        except Exception as e:
+            log(f"Discord error {e}")
+            time.sleep(3)
+
+
+def item_link(key):
+    t, i = key.split(":")
+    return f"https://www.roblox.com/{'bundles' if t == 'Bundle' else 'catalog'}/{i}"
+
+
+def price_text(d):
+    if is_on_sale(d) is False:
+        return "Off sale"
+    if d.get("priceStatus") == "Free" or d.get("price") == 0:
+        return "Free"
+    p = d.get("price") or d.get("lowestPrice")
+    return f"{p:,} Robux" if p else "Unknown"
+
+
+def deadline_text(d):
+    dl = d.get("offSaleDeadline")
+    if not dl:
+        return None
+    try:
+        t = datetime.fromisoformat(dl.replace("Z", "+00:00"))
+        return f"<t:{int(t.timestamp())}:R>"  # Discord shows "in 5 hours"
+    except Exception:
+        return dl
+
+
+def item_alert(webhook, key, d, title_prefix, desc, color, ping):
+    fields = [{"name": "Price", "value": price_text(d), "inline": True},
+              {"name": "Type", "value": str(d.get("itemType", key.split(":")[0])), "inline": True}]
+    if is_limited(d):
+        fields.append({"name": "Limited type", "value": ", ".join(d.get("itemRestrictions") or []),
+                       "inline": True})
+        total = d.get("totalQuantity")
+        if total:
+            stock = d.get("unitsAvailableForConsumption") or 0
+            fields.append({"name": "Stock", "value": f"{stock:,} / {total:,}", "inline": True})
+    dl = deadline_text(d)
+    if dl:
+        fields.append({"name": "Leaves sale", "value": dl, "inline": True})
+    embed = {"title": f"{title_prefix}{d.get('name') or 'Roblox item'}", "url": item_link(key),
+             "description": desc, "color": color, "fields": fields,
+             "footer": {"text": "Made by Roblox"}}
+    thumb = thumbnail_for(key)
+    if thumb:
+        embed["thumbnail"] = {"url": thumb}
+    send_discord(webhook, {"username": "Roblox Alerts", "content": ping, "embeds": [embed]})
+
+
+# --------------------------------------------------------------------------
+# Item rules
+# --------------------------------------------------------------------------
+def key_of(d):
+    return f"{d.get('itemType', 'Asset')}:{d['id']}"
+
+
+def is_roblox(d):
+    return d.get("creatorTargetId") == ROBLOX_ID and d.get("creatorType", "User") == "User"
+
+
+def is_on_sale(d):
+    if d.get("isOffSale") is True or d.get("priceStatus") == "Off Sale":
+        return False
+    if d.get("priceStatus") in ("Free",) or d.get("price") is not None:
+        return True
+    return None  # unknown
+
+
+def is_limited(d):
+    return bool(LIMITED_TAGS & set(d.get("itemRestrictions") or []))
+
+
+def created_recently(d):
+    c = d.get("itemCreatedUtc")
+    if not c:
+        return True
+    try:
+        t = datetime.fromisoformat(c.replace("Z", "+00:00"))
+        return now_utc() - t < timedelta(days=NEW_ITEM_MAX_AGE_DAYS)
+    except Exception:
+        return True
+
+
+# --------------------------------------------------------------------------
+# State
+# --------------------------------------------------------------------------
+def load_state():
+    s = {}
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, encoding="utf-8") as f:
+                s = json.load(f)
+        except Exception as e:
+            log(f"Could not read state ({e}), starting fresh")
+    s.setdefault("index", {})            # key -> {"s": on_sale, "l": limited, "n": name}
+    s.setdefault("newest_seeded", False)
+    s.setdefault("rolimons_ids", [])
+    s.setdefault("rolimons_seeded", False)
+    s.setdefault("alerted_limited", [])
+    s.setdefault("sweep", {"q": 0, "cursor": "", "passes": 0, "bad": []})
+    s.setdefault("check_pos", 0)
+    s.setdefault("spawn_seen", {})       # topic id -> "big" / "small" / "no"
+    s.setdefault("spawn_last", 0)
+    s.setdefault("welcomed", False)
+    return s
+
+
+def save_state(s):
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(s, f)
+    os.replace(tmp, STATE_FILE)
+
+
+# --------------------------------------------------------------------------
+# The watcher
+# --------------------------------------------------------------------------
+class Watcher:
+    def __init__(self, state):
+        self.s = state
+        self.idx = state["index"]
+        self.alerted_limited = set(state["alerted_limited"])
+
+    @property
+    def index_ready(self):
+        return self.s["sweep"]["passes"] >= 1
+
+    # ---- shared update: decides every alert from an item's fresh details ----
+    def observe(self, d, source):
+        if not d or "id" not in d or not is_roblox(d):
+            return
+        key = key_of(d)
+        sale, lim = is_on_sale(d), is_limited(d)
+        old = self.idx.get(key)
+
+        if old is None:
+            self.idx[key] = {"s": sale, "l": lim, "n": d.get("name")}
+            known_ok = (source == "newest" and self.s["newest_seeded"]) or \
+                       (source != "newest" and self.index_ready)
+            recent = created_recently(d)
+            if known_ok and recent:
+                self.alert_new_item(key, d)
+            elif source == "top" and self.index_ready and sale and not lim:
+                # an old item we never saw is suddenly a top seller: it's back on sale
+                self.alert_back_on_sale(key, d)
+            # unknown + limited only counts if the item is brand new; old items that
+            # turn limited are caught by Rolimons and by the status checks
+            if lim and known_ok and recent and key not in self.alerted_limited:
+                self.alert_limited(key, d, was_known=False)
+            return
+
+        if sale is True and old.get("s") is False and not old.get("l"):
+            self.alert_back_on_sale(key, d)
+        if lim and not old.get("l") and key not in self.alerted_limited:
+            self.alert_limited(key, d, was_known=True)
+        if sale is not None:
+            old["s"] = sale
+        old["l"] = lim
+        old["n"] = d.get("name") or old.get("n")
+
+    # ---- alerts ----
+    def alert_new_item(self, key, d):
+        status = "on sale now" if is_on_sale(d) else "uploaded **offsale** (not buyable yet)"
+        log(f"NEW ITEM {key} {d.get('name')}")
+        item_alert(NEW_ITEMS_WEBHOOK, key, d, "", f"🆕 **New item uploaded by Roblox** - {status}",
+                   0x2B90FF, PING_NEW_ITEM)
+
+    def alert_back_on_sale(self, key, d):
+        log(f"BACK ON SALE {key} {d.get('name')}")
+        item_alert(NEW_ITEMS_WEBHOOK, key, d, "",
+                   "🛒 **This Roblox item is ON SALE again!** It was offsale before.",
+                   0x2ECC71, PING_BACK_ON_SALE)
+
+    def alert_limited(self, key, d, was_known):
+        self.alerted_limited.add(key)
+        self.s["alerted_limited"] = sorted(self.alerted_limited)
+        log(f"LIMITED {key} {d.get('name')}")
+        desc = ("🚨 **This Roblox item just went LIMITED!**" if was_known
+                else "🚨 **Roblox LIMITED spotted!**")
+        item_alert(LIMITED_WEBHOOK, key, d, "", desc, 0xE53935, PING_LIMITED)
+
+    # ---- fast feeds ----
+    def check_newest(self):
+        data = (HTTP.get(NEWEST_FEED) or {}).get("data") or []
+        seeding = not self.s["newest_seeded"]
+        for d in data:
+            if seeding:
+                key = key_of(d)
+                if key not in self.idx and is_roblox(d):
+                    self.idx[key] = {"s": is_on_sale(d), "l": is_limited(d), "n": d.get("name")}
+            else:
+                self.observe(d, "newest")
+        if seeding:
+            self.s["newest_seeded"] = True
+            log(f"Newest feed: remembered {len(data)} items")
+
+    def check_top_sellers(self):
+        for d in (HTTP.get(TOP_SELLERS_FEED) or {}).get("data") or []:
+            self.observe(d, "top")
+
+    def check_rolimons(self):
+        data = HTTP.get(ROLIMONS_URL, gap=30) or {}
+        ids = list((data.get("items") or {}).keys())
+        if not ids:
+            return
+        known = set(self.s["rolimons_ids"])
+        if not self.s["rolimons_seeded"]:
+            self.s["rolimons_ids"] = ids
+            self.s["rolimons_seeded"] = True
+            log(f"Rolimons: remembered {len(ids)} limiteds")
+            return
+        fresh = [i for i in ids if i not in known]
+        if fresh:
+            log(f"Rolimons: {len(fresh)} new limited id(s)")
+            for chunk in range(0, len(fresh), 120):
+                for d in HTTP.catalog_details([f"Asset:{i}" for i in fresh[chunk:chunk + 120]]):
+                    if is_roblox(d):
+                        key = key_of(d)
+                        if key not in self.alerted_limited:
+                            self.alert_limited(key, d, was_known=key in self.idx)
+                        self.idx.setdefault(key, {})
+                        self.idx[key].update({"s": is_on_sale(d), "l": True, "n": d.get("name")})
+        self.s["rolimons_ids"] = ids
+
+    # ---- slow background work ----
+    def next_query(self):
+        sw = self.s["sweep"]
+        sw["q"] += 1
+        sw["cursor"] = ""
+        if sw["q"] >= len(SWEEP_QUERIES):
+            sw["q"] = 0
+            sw["passes"] += 1
+            log(f"Discovery pass {sw['passes']} done: tracking {len(self.idx)} Roblox items")
+
+    def sweep_step(self):
+        sw = self.s["sweep"]
+        if sw["q"] >= len(SWEEP_QUERIES):
+            sw["q"], sw["cursor"] = 0, ""
+        q = SWEEP_QUERIES[sw["q"]]
+        if q in sw["bad"]:
+            self.next_query()
+            return
+        url = (CATALOG + "/v1/search/items?CreatorType=User&CreatorTargetId=1&Limit=120"
+               f"&IncludeNotForSale=true&{q}")
+        if sw["cursor"]:
+            url += "&Cursor=" + urllib.parse.quote(sw["cursor"])
+        try:
+            res = HTTP.get(url) or {}
+        except urllib.error.HTTPError as e:
+            if e.code == 400:
+                sw["bad"].append(q)
+                self.next_query()
+                return
+            raise
+        new_keys = []
+        for d in res.get("data") or []:
+            k = f"{d.get('itemType', 'Asset')}:{d['id']}"
+            if k not in self.idx:
+                new_keys.append(k)
+        # look up new ones right away (so a freshly-found item gets judged fairly)
+        for i in range(0, len(new_keys), 120):
+            for d in HTTP.catalog_details(new_keys[i:i + 120]):
+                self.observe(d, "sweep")
+        cur = res.get("nextPageCursor") or ""
+        if cur:
+            sw["cursor"] = cur
+        else:
+            self.next_query()
+
+    def status_step(self):
+        keys = list(self.idx.keys())
+        if not keys:
+            return
+        pos = self.s["check_pos"] % len(keys)
+        batch = keys[pos:pos + 120]
+        self.s["check_pos"] = pos + len(batch)
+        for d in HTTP.catalog_details(batch):
+            self.observe(d, "status")
+
+    # ---- spawn effects ----
+    def check_spawn(self):
+        data = HTTP.get(ANNOUNCEMENTS_URL, gap=2) or {}
+        topics = (data.get("topic_list") or {}).get("topics") or []
+        seen = self.s["spawn_seen"]
+        found_big = []
+        for t in topics:
+            tid = str(t.get("id"))
+            if tid in seen:
+                continue
+            body = ""
+            try:
+                posts = (HTTP.get(TOPIC_URL.format(id=tid), gap=2) or {}).get("post_stream", {}).get("posts") or []
+                if posts:
+                    body = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", posts[0].get("cooked", "")))
+            except Exception as e:
+                log(f"DevForum topic {tid} error {e}")
+                continue
+            text = f"{t.get('title', '')} {body}"
+            if SPAWN_WORDS.search(text) and CREATOR_WORDS.search(text):
+                seen[tid] = "big"
+                found_big.append((t, body))
+            elif SPAWN_WORDS.search(text):
+                seen[tid] = "small"
+                self.spawn_post(t, body, big=False)
+            else:
+                seen[tid] = "no"
+        for t, body in found_big:
+            self.spawn_post(t, body, big=True)
+            self.s.setdefault("spawn_big_links", []).append(
+                f"https://devforum.roblox.com/t/{t.get('slug', 'topic')}/{t.get('id')}")
+        if not found_big:
+            earlier = self.s.get("spawn_big_links") or []
+            if earlier:
+                text = ("🕒 Checked Roblox announcements: nothing new. The creator Spawn Effects "
+                        f"announcement was already posted here: {earlier[-1]}")
+            else:
+                text = ("🕒 Checked Roblox announcements: **no announcement yet** "
+                        "that lets UGC creators upload Spawn Effects.")
+            send_discord(SPAWN_WEBHOOK, {
+                "username": "Spawn Effect Watch",
+                "embeds": [{"description": text, "color": 0x7F8C8D,
+                            "footer": {"text": f"{len(topics)} latest announcements checked"}}]})
+        log(f"Spawn check: {len(found_big)} creator announcement(s)")
+
+    def spawn_post(self, t, body, big):
+        m = SPAWN_WORDS.search(body or "")
+        snippet = body[max(0, m.start() - 80):m.start() + 220].strip() if m else (body or "")[:250]
+        url = f"https://devforum.roblox.com/t/{t.get('slug', 'topic')}/{t.get('id')}"
+        desc = ("🚨 **Roblox announced something about creators and Spawn Effects!**\n"
+                "This could be UGC spawn effects opening up. Read it now and get ready to upload."
+                if big else "✨ New Roblox announcement that mentions **Spawn Effects**.")
+        if snippet:
+            desc += f"\n\n> {snippet[:300]}…"
+        send_discord(SPAWN_WEBHOOK, {"username": "Spawn Effect Watch",
+                                     "content": PING_SPAWN_BIG if big else "",
+                                     "embeds": [{"title": t.get("title", "Roblox announcement"),
+                                                 "url": url, "description": desc,
+                                                 "color": 0xFF4FA3 if big else 0x9B59B6,
+                                                 "footer": {"text": "Roblox DevForum - Announcements"}}]})
+
+    # ---- main loop ----
+    def run_task(self, name, fn):
+        try:
+            fn()
+        except Exception as e:
+            log(f"{name} error: {e}")
+
+    def loop_once(self):
+        start = time.time()
+        self.run_task("newest", self.check_newest)
+        self.run_task("rolimons", self.check_rolimons)
+        self.run_task("top sellers", self.check_top_sellers)
+        if time.time() - self.s["spawn_last"] >= SPAWN_EVERY_MINUTES * 60:
+            self.s["spawn_last"] = time.time()
+            self.run_task("spawn", self.check_spawn)
+        # fill the rest of the minute with background work
+        budget = LOOP_SECONDS - 8
+        n = 0
+        while time.time() - start < budget:
+            if n % 3 == 0:
+                self.run_task("discovery", self.sweep_step)
+            else:
+                self.run_task("status", self.status_step)
+            n += 1
+        save_state(self.s)
+        left = LOOP_SECONDS - (time.time() - start)
+        if left > 0:
+            time.sleep(left)
+
+
+def main():
+    if not NEW_ITEMS_WEBHOOK or not LIMITED_WEBHOOK:
+        log("Missing NEW_ITEMS_WEBHOOK or LIMITED_WEBHOOK - check /etc/roblox-bots.env")
+        sys.exit(1)
+    state = load_state()
+    w = Watcher(state)
+    if not state["welcomed"]:
+        for hook, name in ((NEW_ITEMS_WEBHOOK, "New items + back-on-sale bot"),
+                           (LIMITED_WEBHOOK, "Limited bot")):
+            send_discord(hook, {"username": "Roblox Alerts",
+                                "content": f"✅ {name} is online on your Oracle server. "
+                                           "It's learning the catalog first (about 2 hours) - "
+                                           "alerts for brand-new uploads and Rolimons limiteds work right away."})
+        if SPAWN_WEBHOOK not in (NEW_ITEMS_WEBHOOK, LIMITED_WEBHOOK):
+            send_discord(SPAWN_WEBHOOK, {"username": "Spawn Effect Watch",
+                                         "content": "✅ Spawn effect watcher is online."})
+        state["welcomed"] = True
+        save_state(state)
+    log("Roblox Watcher running")
+    while True:
+        w.loop_once()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        log("Stopped")

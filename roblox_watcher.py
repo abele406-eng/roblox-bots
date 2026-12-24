@@ -217,7 +217,7 @@ def deadline_text(d):
     if not dl:
         return None
     try:
-        t = datetime.fromisoformat(dl.replace("Z", "+00:00"))
+        t = parse_time(dl)
         return f"<t:{int(t.timestamp())}:R>"  # Discord shows "in 5 hours"
     except Exception:
         return dl
@@ -235,6 +235,71 @@ def duration_text(seconds):
     return f"{max(minutes, 1)} min"
 
 
+CODE_HINT = re.compile(r"\b(redeem|code|toy|gift ?card|promo)\b", re.I)
+EVENT_HINT = re.compile(r"\b(event|quest|earn|complete|unlock|award(ed)?|prize|reward|hunt|"
+                        r"play(ing)?|experience|game)\b", re.I)
+PLUS_HINT = re.compile(r"\b(roblox plus|premium|plus members?|subscribers?)\b", re.I)
+
+
+def how_to_get(d):
+    """Plain-English 'how do I get this?' built from Roblox's own item data."""
+    lines = []
+    sale = is_on_sale(d)
+    price = d.get("price")
+    loc = d.get("saleLocationType") or ""
+    lim = is_limited(d)
+    stock, total = d.get("unitsAvailableForConsumption"), d.get("totalQuantity")
+
+    if lim:
+        if sale and stock:
+            lines.append(f"🛍️ Buy it from Roblox now - only **{stock:,}** of {total:,} left!")
+        elif d.get("hasResellers") or d.get("lowestResalePrice") or d.get("lowestPrice"):
+            low = d.get("lowestResalePrice") or d.get("lowestPrice")
+            extra = f" (cheapest right now: {low:,} Robux)" if low else ""
+            lines.append(f"🔁 Sold out from Roblox - buy from resellers{extra} or trade for it.")
+        else:
+            lines.append("🔁 Not sold by Roblox anymore - you can only get it by trading or from resellers.")
+    elif sale:
+        if d.get("priceStatus") == "Free" or price == 0:
+            lines.append("🆓 **Free** - open it in the Avatar Shop and click **Get**.")
+        elif price:
+            lines.append(f"💰 Buy it in the Avatar Shop for **{price:,} Robux**.")
+    else:
+        lines.append("🔒 Not buyable right now. It could be an event/game prize, a code item, "
+                     "or it may go on sale later - you'll get an ON SALE alert if it does.")
+
+    where = {"ShopOnly": "the **Avatar Shop only** (not inside games)",
+             "ShopAndAllExperiences": "the **Avatar Shop** and in games",
+             "ShopAndExperiencesById": "the Avatar Shop and **inside certain games** (see the item page)",
+             "ExperiencesById": "**inside certain games** (see the item page)"}.get(loc)
+    if loc == "ExperiencesDevApiOnly":
+        lines.append("📍 **Only available inside a game/event**, not in the Avatar Shop.")
+    elif where and sale:
+        lines.append(f"📍 Sold in {where}.")
+    elif where and not lim:
+        lines.append(f"📍 When it's on sale, it's sold in {where}.")
+
+    dl = d.get("offSaleDeadline")
+    if dl and sale:
+        try:
+            t = int(parse_time(dl).timestamp())
+            lines.append(f"⏳ **Limited time!** Leaves sale <t:{t}:R> (<t:{t}:f>).")
+        except Exception:
+            pass
+
+    text = d.get("description") or ""
+    if CODE_HINT.search(text):
+        lines.append("🎟️ The description mentions a **code** - this may come from a toy, gift card or promo.")
+    elif EVENT_HINT.search(text) and not sale:
+        lines.append("🎮 The description mentions an **event or game** - read it below for how to earn it.")
+    if PLUS_HINT.search(text):
+        lines.append("⭐ May need **Roblox Plus**.")
+    snippet = re.sub(r"\s+", " ", text).strip()
+    if snippet:
+        lines.append(f"> {snippet[:220]}{'…' if len(snippet) > 220 else ''}")
+    return "\n".join(lines)[:1020]
+
+
 def item_alert(webhook, key, d, title_prefix, desc, color, ping):
     fields = [{"name": "Price", "value": price_text(d), "inline": True},
               {"name": "Type", "value": str(d.get("itemType", key.split(":")[0])), "inline": True}]
@@ -248,6 +313,9 @@ def item_alert(webhook, key, d, title_prefix, desc, color, ping):
     dl = deadline_text(d)
     if dl:
         fields.append({"name": "Leaves sale", "value": dl, "inline": True})
+    how = how_to_get(d)
+    if how:
+        fields.append({"name": "How to get it", "value": how, "inline": False})
     embed = {"title": f"{title_prefix}{d.get('name') or 'Roblox item'}", "url": item_link(key),
              "description": desc, "color": color, "fields": fields,
              "footer": {"text": "Made by Roblox"}}
@@ -280,15 +348,25 @@ def is_limited(d):
     return bool(LIMITED_TAGS & set(d.get("itemRestrictions") or []))
 
 
+def parse_time(value):
+    """Read Roblox timestamps like 2026-10-21T21:47:43.92Z on any Python 3 version."""
+    v = value.strip().replace("Z", "+00:00")
+    m = re.match(r"^(.*T\d\d:\d\d:\d\d)(?:\.(\d+))?(.*)$", v)
+    if m:
+        frac = (m.group(2) or "").ljust(6, "0")[:6]
+        v = m.group(1) + ("." + frac if m.group(2) else "") + m.group(3)
+    return datetime.fromisoformat(v)
+
+
 def created_recently(d):
     c = d.get("itemCreatedUtc")
     if not c:
         return True
     try:
-        t = datetime.fromisoformat(c.replace("Z", "+00:00"))
+        t = parse_time(c)
         return now_utc() - t < timedelta(days=NEW_ITEM_MAX_AGE_DAYS)
     except Exception:
-        return True
+        return False  # can't tell -> don't call it new
 
 
 # --------------------------------------------------------------------------

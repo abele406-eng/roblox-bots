@@ -223,6 +223,18 @@ def deadline_text(d):
         return dl
 
 
+def duration_text(seconds):
+    seconds = max(0, int(seconds))
+    days, rem = divmod(seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes = rem // 60
+    if days:
+        return f"{days} day{'s' if days != 1 else ''}" + (f" {hours} hr" if hours else "")
+    if hours:
+        return f"{hours} hr" + (f" {minutes} min" if minutes else "")
+    return f"{max(minutes, 1)} min"
+
+
 def item_alert(webhook, key, d, title_prefix, desc, color, ping):
     fields = [{"name": "Price", "value": price_text(d), "inline": True},
               {"name": "Type", "value": str(d.get("itemType", key.split(":")[0])), "inline": True}]
@@ -318,6 +330,9 @@ class Watcher:
         self.s = state
         self.idx = state["index"]
         self.alerted_limited = set(state["alerted_limited"])
+        # items we told you are on sale -> when they came on sale (unix time).
+        # Only these get a "went offsale" alert, so the channel doesn't flood.
+        self.onsale_since = state.setdefault("onsale_since", {})
 
     @property
     def index_ready(self):
@@ -349,6 +364,8 @@ class Watcher:
 
         if sale is True and old.get("s") is False and not old.get("l"):
             self.alert_back_on_sale(key, d)
+        if sale is False and old.get("s") is True and not lim and key in self.onsale_since:
+            self.alert_went_offsale(key, d)
         if lim and not old.get("l") and key not in self.alerted_limited:
             self.alert_limited(key, d, was_known=True)
         if sale is not None:
@@ -358,16 +375,28 @@ class Watcher:
 
     # ---- alerts ----
     def alert_new_item(self, key, d):
-        status = "on sale now" if is_on_sale(d) else "uploaded **offsale** (not buyable yet)"
+        on = is_on_sale(d)
+        status = "on sale now" if on else "uploaded **offsale** (not buyable yet)"
+        if on:
+            self.onsale_since[key] = time.time()
         log(f"NEW ITEM {key} {d.get('name')}")
         item_alert(NEW_ITEMS_WEBHOOK, key, d, "", f"🆕 **New item uploaded by Roblox** - {status}",
                    0x2B90FF, PING_NEW_ITEM)
 
     def alert_back_on_sale(self, key, d):
+        self.onsale_since[key] = time.time()
         log(f"BACK ON SALE {key} {d.get('name')}")
         item_alert(NEW_ITEMS_WEBHOOK, key, d, "",
                    "🛒 **This Roblox item is ON SALE again!** It was offsale before.",
                    0x2ECC71, PING_BACK_ON_SALE)
+
+    def alert_went_offsale(self, key, d):
+        since = self.onsale_since.pop(key, None)
+        how_long = f" (it was on sale for {duration_text(time.time() - since)})" if since else ""
+        log(f"WENT OFFSALE {key} {d.get('name')}")
+        item_alert(NEW_ITEMS_WEBHOOK, key, d, "",
+                   f"❌ **This Roblox item is now OFFSALE**{how_long}. You can't buy it anymore.",
+                   0x95A5A6, "")
 
     def alert_limited(self, key, d, was_known):
         self.alerted_limited.add(key)

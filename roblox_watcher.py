@@ -322,8 +322,68 @@ HISTORY_ICONS = {"uploaded": "🆕 Uploaded", "uploaded_offsale": "🆕 Uploaded
                  "on_sale": "🛒 On sale", "offsale": "❌ Went offsale", "limited": "🚨 Went limited"}
 
 
-def history_text(hist, d):
+BOX_RE = re.compile(
+    r"\b(?:came out of|came from|found in|pulled from|inside|from)\s+(?:the|a|an)?\s*"
+    r"((?:[A-Z0-9][\w'’\-]*\s+){0,5}?(?:Gift|Box|Crate|Present|Chest|Egg|Bag|Package|Capsule|Case|Stocking)s?)\b")
+SERIES_STOP = {"the", "of", "a", "an", "and", "with", "for", "in", "on", "to", "my", "your",
+               "roblox", "hat", "hair", "face", "shirt", "pants", "head", "back"}
+
+
+def box_origin(d):
+    m = BOX_RE.search(d.get("description") or "")
+    return m.group(1).strip() if m else None
+
+
+def series_info(d, cache):
+    """Find other Roblox items that share a name phrase (e.g. '... Clockwork Shades')."""
+    name = (d.get("name") or "").strip()
+    if not name:
+        return None
+    key = name.lower()
+    hit = cache.get(key)
+    if hit and time.time() - hit.get("t", 0) < 7 * 86400:
+        return hit.get("v")
+    words = re.findall(r"[\w'’\-]+", name)
+    phrases = []
+    if " - " in name:                      # bundle part like "Octo Chef Tako-Kun - Hat"
+        phrases.append(name.split(" - ")[0].strip())
+    if len(words) >= 3:
+        for pair in (words[-2:], words[:2]):
+            if all(len(w) >= 3 and w.lower() not in SERIES_STOP for w in pair):
+                phrases.append(" ".join(pair))
+    best = None
+    for phrase in dict.fromkeys(phrases):
+        url = (CATALOG + "/v1/search/items/details?Category=1&CreatorType=User&CreatorTargetId=1"
+               "&IncludeNotForSale=true&Limit=30&Keyword=" + urllib.parse.quote(phrase))
+        try:
+            found = (HTTP.get(url, tries=2) or {}).get("data") or []
+        except Exception:
+            continue
+        others = sorted({(x.get("name") or "").strip() for x in found
+                         if phrase.lower() in (x.get("name") or "").lower()
+                         and (x.get("name") or "").strip().lower() != key})
+        if len(others) >= 2 and (best is None or len(others) > len(best["others"])):
+            best = {"phrase": phrase, "others": others, "bundle": " - " in name and phrase == phrases[0]}
+    cache[key] = {"t": time.time(), "v": best}
+    return best
+
+
+def origin_lines(d, cache):
     lines = []
+    box = box_origin(d)
+    if box:
+        lines.append(f"📦 Came out of the **{box}**")
+    s = series_info(d, cache) if cache is not None else None
+    if s:
+        shown = ", ".join(s["others"][:5])
+        more = f" +{len(s['others']) - 5} more" if len(s["others"]) > 5 else ""
+        kind = "set" if s.get("bundle") else "series"
+        lines.append(f"🧩 Part of the **{s['phrase']}** {kind}: {shown}{more}")
+    return lines
+
+
+def history_text(hist, d, extra=None):
+    lines = list(extra or [])
     c = d.get("itemCreatedUtc")
     if c:
         try:
@@ -358,7 +418,11 @@ def item_alert(webhook, key, d, title_prefix, desc, color, ping):
     how = how_to_get(d)
     if how:
         fields.append({"name": "How to get it", "value": how, "inline": False})
-    hist = history_text(d.get("_history"), d)
+    try:
+        extra = origin_lines(d, d.get("_series_cache"))
+    except Exception:
+        extra = []
+    hist = history_text(d.get("_history"), d, extra)
     if hist:
         fields.append({"name": "📜 History", "value": hist, "inline": False})
     embed = {"title": f"{title_prefix}{d.get('name') or 'Roblox item'}", "url": item_link(key),
@@ -527,7 +591,7 @@ class Watcher:
             status = "on sale now" if on else "uploaded **offsale** (not buyable yet)"
             desc = f"🆕 **New item uploaded by Roblox** - {status}"
         log(f"NEW ITEM ({kind}) {key} {d.get('name')}")
-        item_alert(NEW_ITEMS_WEBHOOK, key, dict(d, _history=hist), KIND_LABEL[kind], desc,
+        item_alert(NEW_ITEMS_WEBHOOK, key, dict(d, _history=hist, _series_cache=self.s.setdefault("series_cache", {})), KIND_LABEL[kind], desc,
                    0xF1C40F if kind == "event" else 0x2B90FF, PING_NEW_ITEM)
 
     def alert_back_on_sale(self, key, d):
@@ -553,7 +617,7 @@ class Watcher:
             desc = ("🛒 **This Roblox item is ON SALE again!** It was offsale before - this is "
                     "usually a **limited-time sale**, so don't wait.")
         log(f"BACK ON SALE {key} {d.get('name')}")
-        item_alert(NEW_ITEMS_WEBHOOK, key, dict(d, _history=hist), label, desc,
+        item_alert(NEW_ITEMS_WEBHOOK, key, dict(d, _history=hist, _series_cache=self.s.setdefault("series_cache", {})), label, desc,
                    0x2ECC71, PING_BACK_ON_SALE)
 
     def alert_went_offsale(self, key, d):
@@ -568,8 +632,8 @@ class Watcher:
         else:
             desc = f"❌ **This Roblox item is now OFFSALE.**{how_long} You can't buy it anymore."
         log(f"WENT OFFSALE ({kind}) {key} {d.get('name')}")
-        item_alert(NEW_ITEMS_WEBHOOK, key, dict(d, _history=hist), KIND_LABEL[kind], desc,
-                   0x95A5A6, "")
+        item_alert(NEW_ITEMS_WEBHOOK, key, dict(d, _history=hist, _series_cache=self.s.setdefault("series_cache", {})),
+                   "❌ " + KIND_LABEL[kind], desc, 0x95A5A6, "")
 
     def alert_limited(self, key, d, was_known):
         self.alerted_limited.add(key)
@@ -578,7 +642,7 @@ class Watcher:
         log(f"LIMITED {key} {d.get('name')}")
         desc = ("🚨 **This Roblox item just went LIMITED!**" if was_known
                 else "🚨 **Roblox LIMITED spotted!**")
-        item_alert(LIMITED_WEBHOOK, key, dict(d, _history=hist), "", desc, 0xE53935, PING_LIMITED)
+        item_alert(LIMITED_WEBHOOK, key, dict(d, _history=hist, _series_cache=self.s.setdefault("series_cache", {})), "", desc, 0xE53935, PING_LIMITED)
 
     # ---- fast feeds ----
     def check_newest(self):

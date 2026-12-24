@@ -1,0 +1,19 @@
+name: Test Watcher Alerts
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Send 3 test alerts with real Roblox items
+        env:
+          NEW_ITEMS_WEBHOOK: ${{ secrets.NEW_ITEMS_WEBHOOK }}
+          LIMITED_WEBHOOK: ${{ secrets.LIMITED_WEBHOOK }}
+        run: python test_live_alerts.py

@@ -9,7 +9,8 @@ through the exact same detection code the Oracle server uses.
                          -> "now OFFSALE (it was on sale for 2 days)".
   3. Limited           : Adurite Clockwork Shades - the newest Roblox limited (an old
                          2015 offsale item). Treated as not limited before -> "went LIMITED".
-  4. New upload        : Roblox's newest catalog item -> "New item uploaded".
+  4. New upload        : Roblox's newest catalog item -> "New item uploaded"
+                         (shows the EVENT ITEM label if it's an event item).
 
 No @everyone pings. Every alert says TEST.
 """
@@ -28,7 +29,7 @@ _real_item_alert = W.item_alert
 
 
 def test_item_alert(webhook, key, d, prefix, desc, color, ping):
-    _real_item_alert(webhook, key, d, "🧪 TEST: ", desc + TEST_NOTE, color, "")
+    _real_item_alert(webhook, key, d, "🧪 TEST: " + prefix, desc + TEST_NOTE, color, "")
 
 
 W.item_alert = test_item_alert
@@ -59,6 +60,7 @@ key = f"Asset:{OFFSALE_TEST_ID}"
 d = details.get(key)
 if d and key in w.onsale_since:
     w.onsale_since[key] -= 2 * 86400
+    w.s["history"][key][-1][0] -= 2 * 86400  # the sale "started" 2 days ago
     gone = dict(d, isOffSale=True, priceStatus="Off Sale", offSaleDeadline=None)
     w.observe(gone, "status")
     sent.append(f"Went offsale: {d.get('name')}")

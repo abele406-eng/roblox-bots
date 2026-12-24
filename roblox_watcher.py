@@ -300,6 +300,48 @@ def how_to_get(d):
     return "\n".join(lines)[:1020]
 
 
+def classify(d):
+    """'event' (earned, not bought), 'limited_time' (sale with an end), or 'regular'."""
+    sale = is_on_sale(d)
+    lim = is_limited(d)
+    text = d.get("description") or ""
+    if d.get("saleLocationType") == "ExperiencesDevApiOnly":
+        return "event"
+    if not sale and not lim:
+        placeholder_price = (d.get("price") or 0) <= 1
+        no_stock_collectible = bool(d.get("collectibleItemId")) and not d.get("totalQuantity")
+        if placeholder_price or no_stock_collectible or EVENT_HINT.search(text):
+            return "event"
+    if sale and d.get("offSaleDeadline"):
+        return "limited_time"
+    return "regular"
+
+
+KIND_LABEL = {"event": "🎁 EVENT ITEM: ", "limited_time": "⏳ LIMITED-TIME SALE: ", "regular": ""}
+HISTORY_ICONS = {"uploaded": "🆕 Uploaded", "uploaded_offsale": "🆕 Uploaded (offsale)",
+                 "on_sale": "🛒 On sale", "offsale": "❌ Went offsale", "limited": "🚨 Went limited"}
+
+
+def history_text(hist, d):
+    lines = []
+    c = d.get("itemCreatedUtc")
+    if c:
+        try:
+            lines.append(f"📅 Released <t:{int(parse_time(c).timestamp())}:D>")
+        except Exception:
+            pass
+    for ts, ev, price in (hist or [])[-8:]:
+        label = HISTORY_ICONS.get(ev, ev)
+        extra = f" ({price:,} Robux)" if ev == "on_sale" and price else ""
+        lines.append(f"<t:{int(ts)}:d> {label}{extra}")
+    fav = d.get("favoriteCount")
+    if fav:
+        lines.append(f"❤️ {fav:,} favorites")
+    if hist:
+        lines.append("*History starts when your bot began watching this item.*")
+    return "\n".join(lines)[:1020]
+
+
 def item_alert(webhook, key, d, title_prefix, desc, color, ping):
     fields = [{"name": "Price", "value": price_text(d), "inline": True},
               {"name": "Type", "value": str(d.get("itemType", key.split(":")[0])), "inline": True}]
@@ -316,6 +358,9 @@ def item_alert(webhook, key, d, title_prefix, desc, color, ping):
     how = how_to_get(d)
     if how:
         fields.append({"name": "How to get it", "value": how, "inline": False})
+    hist = history_text(d.get("_history"), d)
+    if hist:
+        fields.append({"name": "📜 History", "value": hist, "inline": False})
     embed = {"title": f"{title_prefix}{d.get('name') or 'Roblox item'}", "url": item_link(key),
              "description": desc, "color": color, "fields": fields,
              "footer": {"text": "Made by Roblox"}}
@@ -452,37 +497,88 @@ class Watcher:
         old["n"] = d.get("name") or old.get("n")
 
     # ---- alerts ----
+    def record(self, key, event, d):
+        """Remember what happened to an item, so alerts can show its history."""
+        hist = self.s.setdefault("history", {}).setdefault(key, [])
+        price = d.get("price") if event == "on_sale" else None
+        hist.append([int(time.time()), event, price])
+        del hist[:-12]
+        return hist
+
+    def kind_of(self, key, d=None, default="regular"):
+        kinds = self.s.setdefault("kinds", {})
+        if d is not None and key not in kinds:
+            kinds[key] = classify(d) if classify(d) != "regular" else default
+        return kinds.get(key, default)
+
     def alert_new_item(self, key, d):
         on = is_on_sale(d)
-        status = "on sale now" if on else "uploaded **offsale** (not buyable yet)"
+        kind = self.kind_of(key, d)
+        hist = self.record(key, "uploaded" if on else "uploaded_offsale", d)
         if on:
             self.onsale_since[key] = time.time()
-        log(f"NEW ITEM {key} {d.get('name')}")
-        item_alert(NEW_ITEMS_WEBHOOK, key, d, "", f"🆕 **New item uploaded by Roblox** - {status}",
-                   0x2B90FF, PING_NEW_ITEM)
+            self.record(key, "on_sale", d)
+        if kind == "event":
+            desc = ("🎁 **New EVENT item from Roblox** - you earn this from an event or game, "
+                    "it isn't sold in the Avatar Shop.")
+        elif kind == "limited_time":
+            desc = "🆕 **New item uploaded by Roblox** - on sale for a **limited time** only!"
+        else:
+            status = "on sale now" if on else "uploaded **offsale** (not buyable yet)"
+            desc = f"🆕 **New item uploaded by Roblox** - {status}"
+        log(f"NEW ITEM ({kind}) {key} {d.get('name')}")
+        item_alert(NEW_ITEMS_WEBHOOK, key, dict(d, _history=hist), KIND_LABEL[kind], desc,
+                   0xF1C40F if kind == "event" else 0x2B90FF, PING_NEW_ITEM)
 
     def alert_back_on_sale(self, key, d):
         self.onsale_since[key] = time.time()
+        kinds = self.s.setdefault("kinds", {})
+        hist = self.record(key, "on_sale", d)
+        fresh_release = False
+        try:
+            c = d.get("itemCreatedUtc")
+            fresh_release = bool(c) and now_utc() - parse_time(c) < timedelta(days=30) \
+                and not d.get("offSaleDeadline")
+        except Exception:
+            pass
+        if fresh_release:
+            # uploaded offsale recently and now released for real
+            kinds[key] = "regular"
+            label = ""
+            desc = "🛒 **Now ON SALE!** This new Roblox item was uploaded offsale and just got released."
+        else:
+            # an old offsale item coming back is (almost always) a limited-time sale
+            kinds[key] = "limited_time"
+            label = KIND_LABEL["limited_time"]
+            desc = ("🛒 **This Roblox item is ON SALE again!** It was offsale before - this is "
+                    "usually a **limited-time sale**, so don't wait.")
         log(f"BACK ON SALE {key} {d.get('name')}")
-        item_alert(NEW_ITEMS_WEBHOOK, key, d, "",
-                   "🛒 **This Roblox item is ON SALE again!** It was offsale before.",
+        item_alert(NEW_ITEMS_WEBHOOK, key, dict(d, _history=hist), label, desc,
                    0x2ECC71, PING_BACK_ON_SALE)
 
     def alert_went_offsale(self, key, d):
         since = self.onsale_since.pop(key, None)
-        how_long = f" (it was on sale for {duration_text(time.time() - since)})" if since else ""
-        log(f"WENT OFFSALE {key} {d.get('name')}")
-        item_alert(NEW_ITEMS_WEBHOOK, key, d, "",
-                   f"❌ **This Roblox item is now OFFSALE**{how_long}. You can't buy it anymore.",
+        how_long = f" It was on sale for **{duration_text(time.time() - since)}**." if since else ""
+        kind = self.kind_of(key)
+        hist = self.record(key, "offsale", d)
+        if kind == "limited_time":
+            desc = f"⏳ **Limited-time sale ENDED** - this item is offsale again.{how_long}"
+        elif kind == "event":
+            desc = f"🎁 **Event item is no longer available.**{how_long}"
+        else:
+            desc = f"❌ **This Roblox item is now OFFSALE.**{how_long} You can't buy it anymore."
+        log(f"WENT OFFSALE ({kind}) {key} {d.get('name')}")
+        item_alert(NEW_ITEMS_WEBHOOK, key, dict(d, _history=hist), KIND_LABEL[kind], desc,
                    0x95A5A6, "")
 
     def alert_limited(self, key, d, was_known):
         self.alerted_limited.add(key)
         self.s["alerted_limited"] = sorted(self.alerted_limited)
+        hist = self.record(key, "limited", d)
         log(f"LIMITED {key} {d.get('name')}")
         desc = ("🚨 **This Roblox item just went LIMITED!**" if was_known
                 else "🚨 **Roblox LIMITED spotted!**")
-        item_alert(LIMITED_WEBHOOK, key, d, "", desc, 0xE53935, PING_LIMITED)
+        item_alert(LIMITED_WEBHOOK, key, dict(d, _history=hist), "", desc, 0xE53935, PING_LIMITED)
 
     # ---- fast feeds ----
     def check_newest(self):

@@ -61,6 +61,21 @@ TOP_SELLERS_FEED = (CATALOG + "/v1/search/items/details?Category=1&CreatorType=U
 COLLECTIBLES_FEED = (CATALOG + "/v1/search/items/details?Category=1&CreatorType=User"
                      "&CreatorTargetId=1&SalesTypeFilter=2&SortType=2&SortAggregation=1"
                      "&IncludeNotForSale=true&Limit=30")
+# every Roblox item that's on sale right now (about 1000) - re-read every ~2 minutes
+ONSALE_LIST = (CATALOG + "/v1/search/items?Category=1&CreatorType=User&CreatorTargetId=1"
+               "&Limit=120&SortType=3")
+ONSALE_EVERY_LOOPS = 2
+
+
+def build_limited_queries():
+    cats = ["Category=1", "Category=11", "Category=3", "Category=12"]
+    cats += [f"Category=11&Subcategory={s}" for s in (9, 19, 20, 21, 22, 23, 24, 25, 26)]
+    sorts = ["SortType=1&SortAggregation=5", "SortType=2&SortAggregation=5",
+             "SortType=3", "SortType=4", "SortType=5", "SortType=0"]
+    return [f"{c}&{s}" for c in cats for s in sorts]
+
+
+LIMITED_LIST_QUERIES = build_limited_queries()
 ROLIMONS_URL = "https://www.rolimons.com/itemapi/itemdetails"
 SELF_UPDATE_URL = os.environ.get(
     "SELF_UPDATE_URL",
@@ -68,7 +83,7 @@ SELF_UPDATE_URL = os.environ.get(
 UPDATE_EVERY_MINUTES = int(os.environ.get("UPDATE_EVERY_MINUTES", "60"))
 HEALTH_WEBHOOK = (os.environ.get("HEALTH_WEBHOOK") or "").strip() or LIMITED_WEBHOOK
 FAILS_BEFORE_WARNING = 5      # a source must fail this many loops in a row
-VERSION = "2026-12-25 health+backup-limited+self-update"
+VERSION = "2026-12-25c full on-sale list + real went-limited only"
 ANNOUNCEMENTS_URL = "https://devforum.roblox.com/c/updates/announcements/36.json"
 TOPIC_URL = "https://devforum.roblox.com/t/{id}.json"
 
@@ -519,6 +534,10 @@ def load_state():
     s.setdefault("update_last", 0)
     s.setdefault("daily_last", 0)
     s.setdefault("version_announced", "")
+    s.setdefault("alerted_new", [])      # keys we sent a new-item alert for
+    s.setdefault("onsale_seen", {})      # key -> first time we saw it on sale (start unknown)
+    s.setdefault("limset", {"q": 0, "cursor": "", "known": [], "seeded": False, "bad": []})
+    s.setdefault("loop_n", 0)
     return s
 
 
@@ -563,17 +582,15 @@ class Watcher:
             elif source == "top" and self.index_ready and sale and not lim:
                 # an old item we never saw is suddenly a top seller: it's back on sale
                 self.alert_back_on_sale(key, d)
-            # unknown + limited only counts if the item is brand new; old items that
-            # turn limited are caught by Rolimons and by the status checks
-            if lim and known_ok and recent and key not in self.alerted_limited:
-                self.alert_limited(key, d, was_known=False)
+            # a brand-new item that's limited from the start is a new release (it gets a
+            # new-item alert), not an item that "went limited" - no limited alert
             return
 
         if sale is True and old.get("s") is False and not old.get("l"):
             self.alert_back_on_sale(key, d)
         if sale is False and old.get("s") is True and not lim and key in self.onsale_since:
             self.alert_went_offsale(key, d)
-        if lim and not old.get("l") and key not in self.alerted_limited:
+        if lim and old.get("l") is False and key not in self.alerted_limited:
             self.alert_limited(key, d, was_known=True)
         if sale is not None:
             old["s"] = sale
@@ -596,6 +613,11 @@ class Watcher:
         return kinds.get(key, default)
 
     def alert_new_item(self, key, d):
+        an = self.s["alerted_new"]
+        if key in an:
+            return
+        an.append(key)
+        del an[:-500]
         on = is_on_sale(d)
         kind = self.kind_of(key, d)
         hist = self.record(key, "uploaded" if on else "uploaded_offsale", d)
@@ -642,7 +664,13 @@ class Watcher:
 
     def alert_went_offsale(self, key, d):
         since = self.onsale_since.pop(key, None)
-        how_long = f" It was on sale for **{duration_text(time.time() - since)}**." if since else ""
+        seen = self.s["onsale_seen"].pop(key, None)
+        if since:
+            how_long = f" It was on sale for **{duration_text(time.time() - since)}**."
+        elif seen:
+            how_long = f" It was on sale for at least **{duration_text(time.time() - seen)}**."
+        else:
+            how_long = ""
         kind = self.kind_of(key)
         hist = self.record(key, "offsale", d)
         if kind == "limited_time":
@@ -683,6 +711,143 @@ class Watcher:
         for d in (HTTP.get(TOP_SELLERS_FEED) or {}).get("data") or []:
             self.observe(d, "top")
 
+    def went_limited_check(self, key, d, strict=False):
+        """True only for an item that was NOT limited and just became limited.
+        Items released as limiteds from the start (new limited drops) don't count."""
+        if not is_limited(d):
+            return False
+        known = self.idx.get(key)
+        if known is not None and "l" in known:
+            return known["l"] is False        # we saw it as a normal item before
+        if strict:
+            return False   # backup feed: only items we've seen before (old limiteds sell well daily)
+        # never seen: only count old items (a 2014 hat going limited, like
+        # Festive Sword Valkyrie) - a brand-new limited is a new release.
+        try:
+            created = parse_time(d.get("itemCreatedUtc") or "")
+        except Exception:
+            return False
+        return now_utc() - created > timedelta(days=30)
+
+    # ---- the full on-sale list: exact back-on-sale / offsale detection ----
+    def fetch_all(self, base, max_pages=20):
+        keys, cur = [], ""
+        for _ in range(max_pages):
+            url = base + ("&Cursor=" + urllib.parse.quote(cur) if cur else "")
+            res = HTTP.get(url) or {}
+            keys += [f"{d.get('itemType', 'Asset')}:{d['id']}" for d in res.get("data") or []]
+            cur = res.get("nextPageCursor") or ""
+            if not cur:
+                return keys
+        return None
+
+    def details_for(self, keys):
+        keys = list(keys)
+        out = []
+        for i in range(0, len(keys), 120):
+            out += HTTP.catalog_details(keys[i:i + 120])
+        return out
+
+    def remember(self, key, d):
+        e = self.idx.setdefault(key, {})
+        sale = is_on_sale(d)
+        if sale is not None:
+            e["s"] = sale
+        e["l"] = is_limited(d)
+        e["n"] = d.get("name") or e.get("n")
+        e["t"] = int(time.time())
+
+    def check_onsale_list(self):
+        keys = self.fetch_all(ONSALE_LIST)
+        if keys is None or len(keys) < 100:
+            raise RuntimeError(f"on-sale list incomplete ({'too long' if keys is None else len(keys)})")
+        now_set = set(keys)
+        prev = self.s.get("onsale_set")
+        if prev is None:
+            # first look: remember everything on sale right now, no alerts
+            for d in self.details_for(now_set):
+                k = key_of(d)
+                self.remember(k, d)
+                self.s["onsale_seen"].setdefault(k, time.time())
+            self.s["onsale_set"] = sorted(now_set)
+            log(f"On-sale list: remembered {len(now_set)} Roblox items on sale")
+            return
+        prev = set(prev)
+        appeared, gone = now_set - prev, prev - now_set
+        # Roblox's search can lag a minute: only trust the item's own details
+        for d in self.details_for(appeared):
+            k = key_of(d)
+            if not is_roblox(d) or not is_on_sale(d):
+                now_set.discard(k)
+                continue
+            if k in self.onsale_since:          # already announced as on sale
+                self.remember(k, d)
+                continue
+            if k not in self.s["alerted_new"] and created_recently(d):
+                self.alert_new_item(k, d)
+            else:
+                self.alert_back_on_sale(k, d)
+            self.remember(k, d)
+        for d in self.details_for(gone):
+            k = key_of(d)
+            if is_on_sale(d):
+                now_set.add(k)                  # still on sale, search just missed it
+                continue
+            old = self.idx.get(k) or {}
+            was_limited = old.get("l")
+            if old.get("s") is not False:       # not already reported by another check
+                self.alert_went_offsale(k, d)
+            if is_limited(d) and was_limited is False and k not in self.alerted_limited:
+                self.alert_limited(k, d, was_known=True)
+            self.remember(k, d)
+        self.s["onsale_set"] = sorted(now_set)
+
+    # ---- the full limited list: catches offsale items that turn limited ----
+    def limited_list_step(self):
+        ls = self.s["limset"]
+        known = set(ls["known"])
+        if ls["q"] >= len(LIMITED_LIST_QUERIES):
+            ls["q"], ls["cursor"] = 0, ""
+            if not ls["seeded"]:
+                ls["seeded"] = True
+                log(f"Limited list: remembered {len(known)} Roblox limiteds")
+        q = LIMITED_LIST_QUERIES[ls["q"]]
+        if q in ls["bad"]:
+            ls["q"] += 1
+            ls["cursor"] = ""
+            return
+        url = (CATALOG + "/v1/search/items?CreatorType=User&CreatorTargetId=1&Limit=120"
+               f"&SalesTypeFilter=2&IncludeNotForSale=true&{q}")
+        if ls["cursor"]:
+            url += "&Cursor=" + urllib.parse.quote(ls["cursor"])
+        try:
+            res = HTTP.get(url) or {}
+        except urllib.error.HTTPError as e:
+            if e.code == 400:
+                ls["bad"].append(q)
+                ls["q"] += 1
+                ls["cursor"] = ""
+                return
+            raise
+        fresh = []
+        for d in res.get("data") or []:
+            k = f"{d.get('itemType', 'Asset')}:{d['id']}"
+            if k not in known:
+                known.add(k)
+                fresh.append(k)
+        if fresh:
+            for d in self.details_for(fresh):
+                k = key_of(d)
+                if (ls["seeded"] and k not in self.alerted_limited
+                        and self.went_limited_check(k, d, strict=True)):
+                    self.alert_limited(k, d, was_known=True)
+                if is_roblox(d):
+                    self.remember(k, d)
+        ls["known"] = sorted(known)
+        ls["cursor"] = res.get("nextPageCursor") or ""
+        if not ls["cursor"]:
+            ls["q"] += 1
+
     def check_collectibles(self):
         """Backup limited detector (doesn't need Rolimons).
         Today's top-selling Roblox limiteds - anything here we didn't already
@@ -694,12 +859,7 @@ class Watcher:
             # first look: remember what's there without alerting, except items
             # Rolimons didn't have when we started (those went limited since).
             for d in data:
-                key = key_of(d)
-                seen.add(key)
-                if (is_roblox(d) and is_limited(d) and self.s["rolimons_seeded"]
-                        and str(d.get("id")) not in rol and key not in self.alerted_limited
-                        and d.get("itemType", "Asset") == "Asset"):
-                    self.alert_limited(key, d, was_known=True)
+                seen.add(key_of(d))
             self.s["coll_seen"] = sorted(seen)
             self.s["coll_seeded"] = True
             log(f"Backup limited feed: remembered {len(data)} items")
@@ -711,12 +871,8 @@ class Watcher:
             seen.add(key)
             if not (is_roblox(d) and is_limited(d)) or key in self.alerted_limited:
                 continue
-            known_limited = (self.idx.get(key) or {}).get("l")
-            in_rolimons_before = str(d.get("id")) in rol
-            if known_limited or in_rolimons_before:
-                continue   # an old limited that's just selling well today
-            if not self.s["rolimons_seeded"] and key not in self.idx and not self.s["sweep"].get("lim_passes"):
-                continue   # can't tell old from new until the catalog is learned
+            if not self.went_limited_check(key, d, strict=True):
+                continue
             self.alert_limited(key, d, was_known=True)
             self.idx.setdefault(key, {})
             self.idx[key].update({"s": is_on_sale(d), "l": True, "n": d.get("name")})
@@ -740,7 +896,7 @@ class Watcher:
                 for d in HTTP.catalog_details([f"Asset:{i}" for i in fresh[chunk:chunk + 120]]):
                     if is_roblox(d):
                         key = key_of(d)
-                        if key not in self.alerted_limited:
+                        if key not in self.alerted_limited and self.went_limited_check(key, d):
                             self.alert_limited(key, d, was_known=key in self.idx)
                         self.idx.setdefault(key, {})
                         self.idx[key].update({"s": is_on_sale(d), "l": True, "n": d.get("name")})
@@ -895,7 +1051,7 @@ class Watcher:
 
     def health_text(self):
         lines = []
-        for name in ("newest uploads", "Rolimons limiteds", "top sellers",
+        for name in ("on-sale list", "newest uploads", "Rolimons limiteds", "top sellers",
                      "backup limited feed", "Roblox announcements"):
             h = self.s["health"].get(name)
             if not h:
@@ -907,7 +1063,11 @@ class Watcher:
         sw = self.s["sweep"]
         lines.append(f"📦 Tracking **{len(self.idx)}** Roblox items "
                      f"({sw['passes']} full catalog passes done)")
-        lines.append(f"💎 Knows **{len(self.s['rolimons_ids'])}** limiteds from Rolimons")
+        lines.append(f"🛒 Watching **{len(self.s.get('onsale_set') or [])}** Roblox items on sale right now")
+        ls = self.s["limset"]
+        lines.append(f"💎 Knows **{len(ls['known'])}** Roblox limiteds"
+                     + ("" if ls["seeded"] else " (still learning)")
+                     + f", {len(self.s['rolimons_ids'])} from Rolimons")
         return "\n".join(lines)
 
     def post_status(self, title):
@@ -950,6 +1110,9 @@ class Watcher:
         self.run_task("Rolimons limiteds", self.check_rolimons, watch=True)
         self.run_task("top sellers", self.check_top_sellers, watch=True)
         self.run_task("backup limited feed", self.check_collectibles, watch=True)
+        self.s["loop_n"] += 1
+        if self.s["loop_n"] % ONSALE_EVERY_LOOPS == 1 or self.s.get("onsale_set") is None:
+            self.run_task("on-sale list", self.check_onsale_list, watch=True)
         if time.time() - self.s["spawn_last"] >= SPAWN_EVERY_MINUTES * 60:
             # line up with the top of the hour so the time doesn't drift
             self.s["spawn_last"] = (time.time() // 3600) * 3600
@@ -965,9 +1128,11 @@ class Watcher:
         n = 0
         while time.time() - start < budget:
             if n % 3 == 0:
-                self.run_task("discovery", self.sweep_step)
-            else:
+                self.run_task("limited list", self.limited_list_step)
+            elif n % 3 == 1:
                 self.run_task("status", self.status_step)
+            else:
+                self.run_task("discovery", self.sweep_step)
             n += 1
         save_state(self.s)
         left = LOOP_SECONDS - (time.time() - start)

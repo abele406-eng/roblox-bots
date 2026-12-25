@@ -21,6 +21,8 @@ checked every minute so the big stuff is caught quickly.
 Settings come from environment variables (see roblox-bots.env).
 """
 
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -37,6 +39,11 @@ from datetime import datetime, timedelta, timezone
 NEW_ITEMS_WEBHOOK = (os.environ.get("NEW_ITEMS_WEBHOOK") or "").strip()
 LIMITED_WEBHOOK = (os.environ.get("LIMITED_WEBHOOK") or "").strip()
 SPAWN_WEBHOOK = (os.environ.get("SPAWN_WEBHOOK") or "").strip() or NEW_ITEMS_WEBHOOK
+# A separate spawn-effect channel can also be set from GitHub (Actions -> "Set Spawn Webhook").
+# The webhook is stored encrypted in the repo; only this server can unlock it.
+SPAWN_WEBHOOK_ENC_URL = os.environ.get(
+    "SPAWN_WEBHOOK_ENC_URL",
+    "https://raw.githubusercontent.com/abele406-eng/roblox-bots/main/spawn_webhook.enc")
 STATE_FILE = os.environ.get("STATE_FILE", "watcher_state.json")
 LOOP_SECONDS = int(os.environ.get("LOOP_SECONDS", "60"))
 SPAWN_EVERY_MINUTES = int(os.environ.get("SPAWN_EVERY_MINUTES", "60"))
@@ -83,7 +90,7 @@ SELF_UPDATE_URL = os.environ.get(
 UPDATE_EVERY_MINUTES = int(os.environ.get("UPDATE_EVERY_MINUTES", "60"))
 HEALTH_WEBHOOK = (os.environ.get("HEALTH_WEBHOOK") or "").strip() or LIMITED_WEBHOOK
 FAILS_BEFORE_WARNING = 5      # a source must fail this many loops in a row
-VERSION = "2026-12-25c full on-sale list + real went-limited only"
+VERSION = "2026-12-25d separate spawn channel"
 ANNOUNCEMENTS_URL = "https://devforum.roblox.com/c/updates/announcements/36.json"
 TOPIC_URL = "https://devforum.roblox.com/t/{id}.json"
 
@@ -182,6 +189,30 @@ class Http:
 
 
 HTTP = Http()
+
+
+def secret_key():
+    """Key made from the two webhooks this server already has (never stored in the repo)."""
+    return hashlib.sha256((LIMITED_WEBHOOK + "|" + NEW_ITEMS_WEBHOOK).encode()).digest()
+
+
+def unlock(blob, key):
+    nonce, ct, tag = (bytes.fromhex(blob[k]) for k in ("nonce", "ct", "tag"))
+    good = hmac.new(key, b"tag" + nonce + ct, hashlib.sha256).digest()
+    if not hmac.compare_digest(good, tag):
+        return None
+    stream = b"".join(hmac.new(key, b"ks" + nonce + i.to_bytes(4, "big"), hashlib.sha256).digest()
+                      for i in range(len(ct) // 32 + 1))
+    return bytes(a ^ b for a, b in zip(ct, stream)).decode()
+
+
+def lock(text, key, nonce):
+    raw = text.encode()
+    stream = b"".join(hmac.new(key, b"ks" + nonce + i.to_bytes(4, "big"), hashlib.sha256).digest()
+                      for i in range(len(raw) // 32 + 1))
+    ct = bytes(a ^ b for a, b in zip(raw, stream))
+    tag = hmac.new(key, b"tag" + nonce + ct, hashlib.sha256).digest()
+    return {"nonce": nonce.hex(), "ct": ct.hex(), "tag": tag.hex()}
 
 
 # --------------------------------------------------------------------------
@@ -1075,6 +1106,34 @@ class Watcher:
             "title": title, "description": self.health_text(), "color": 0x3498DB,
             "footer": {"text": f"version {VERSION}"}}]})
 
+    # ---- separate spawn-effect channel (set from GitHub) ----
+    def load_spawn_webhook(self):
+        global SPAWN_WEBHOOK
+        if os.environ.get("SPAWN_WEBHOOK"):
+            return                      # set on the server itself
+        try:
+            req = urllib.request.Request(SPAWN_WEBHOOK_ENC_URL + f"?t={int(time.time())}", headers=HEADERS)
+            with urllib.request.urlopen(req, timeout=30) as r:
+                blob = json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return                  # not set up: spawn posts stay in #new-items
+            raise
+        url = unlock(blob, secret_key())
+        if not url or not url.startswith("https://"):
+            raise RuntimeError("spawn webhook in GitHub couldn't be unlocked - the "
+                               "NEW_ITEMS_WEBHOOK / LIMITED_WEBHOOK secrets don't match the server")
+        url = url.strip()
+        if url != SPAWN_WEBHOOK:
+            SPAWN_WEBHOOK = url
+            log("Spawn effect alerts now go to their own channel")
+            mark = hashlib.sha256(url.encode()).hexdigest()[:16]
+            if self.s.get("spawn_hook_mark") != mark:
+                self.s["spawn_hook_mark"] = mark
+                send_discord(SPAWN_WEBHOOK, {"username": "Spawn Effect Watch", "content":
+                    "✅ Spawn Effect Watch will post here from now on. Every hour it checks Roblox "
+                    "announcements and tells you if UGC creators can upload Spawn Effects."})
+
     # ---- self-update (so fixes reach the server within an hour) ----
     def self_update(self):
         try:
@@ -1120,6 +1179,9 @@ class Watcher:
         if time.time() - self.s["daily_last"] >= 24 * 3600:
             self.s["daily_last"] = time.time()
             self.run_task("daily status", lambda: self.post_status("🟢 Daily check: bots are running"))
+        if time.time() - self.s.get("spawn_hook_last", 0) >= 15 * 60:
+            self.s["spawn_hook_last"] = time.time()
+            self.run_task("spawn channel setting", self.load_spawn_webhook, watch=True)
         if time.time() - self.s["update_last"] >= UPDATE_EVERY_MINUTES * 60:
             self.s["update_last"] = time.time()
             self.run_task("self-update", self.self_update)
@@ -1158,6 +1220,7 @@ def main():
                                          "content": "✅ Spawn effect watcher is online."})
         state["welcomed"] = True
         save_state(state)
+    w.run_task("spawn channel setting", w.load_spawn_webhook)
     if state.get("version_announced") != VERSION:
         state["version_announced"] = VERSION
         state["daily_last"] = time.time()

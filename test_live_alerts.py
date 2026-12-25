@@ -73,9 +73,11 @@ if d and key in w.onsale_since and not ONLY_LIMITED:
 key = f"Asset:{LIMITED_ID}"
 d = details.get(key)
 if d and W.is_limited(d) and not W.is_on_sale(d):
-    live = w.fetch_all(W.ONSALE_LIST)
-    print(f"on-sale list right now: {len(live or [])} Roblox items")
-    state["onsale_set"] = sorted(set(live or []) | {key})   # last check: it was on sale
+    # stand-in for the rest of the on-sale list (unchanged), so the test only
+    # has to look up this one item and doesn't get rate-limited by Roblox
+    others = [f"Asset:{n}" for n in range(1, 150)]
+    w.fetch_all = lambda base, max_pages=20: list(others)     # now: the item is gone
+    state["onsale_set"] = sorted(set(others) | {key})        # last check: it was on sale
     w.idx[key] = {"s": True, "l": False, "n": d.get("name")}
     w.s["onsale_seen"][key] = W.time.time() - 2 * 86400     # seen on sale 2 days ago
     w.check_onsale_list()

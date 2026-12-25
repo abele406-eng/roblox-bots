@@ -57,7 +57,18 @@ NEWEST_FEED = (CATALOG + "/v1/search/items/details?Category=1&CreatorType=User"
                "&CreatorTargetId=1&SortType=3&SortAggregation=5&Limit=30&IncludeNotForSale=true")
 TOP_SELLERS_FEED = (CATALOG + "/v1/search/items/details?Category=1&CreatorType=User"
                     "&CreatorTargetId=1&SortType=2&SortAggregation=1&MinPrice=1&Limit=30")
+# backup limited detector: today's top-selling Roblox collectibles/limiteds
+COLLECTIBLES_FEED = (CATALOG + "/v1/search/items/details?Category=1&CreatorType=User"
+                     "&CreatorTargetId=1&SalesTypeFilter=2&SortType=2&SortAggregation=1"
+                     "&IncludeNotForSale=true&Limit=30")
 ROLIMONS_URL = "https://www.rolimons.com/itemapi/itemdetails"
+SELF_UPDATE_URL = os.environ.get(
+    "SELF_UPDATE_URL",
+    "https://raw.githubusercontent.com/abele406-eng/roblox-bots/main/roblox_watcher.py")
+UPDATE_EVERY_MINUTES = int(os.environ.get("UPDATE_EVERY_MINUTES", "60"))
+HEALTH_WEBHOOK = (os.environ.get("HEALTH_WEBHOOK") or "").strip() or LIMITED_WEBHOOK
+FAILS_BEFORE_WARNING = 5      # a source must fail this many loops in a row
+VERSION = "2026-12-25 health+backup-limited+self-update"
 ANNOUNCEMENTS_URL = "https://devforum.roblox.com/c/updates/announcements/36.json"
 TOPIC_URL = "https://devforum.roblox.com/t/{id}.json"
 
@@ -72,7 +83,10 @@ def build_sweep_queries():
     cats += [f"Category=11&Subcategory={s}" for s in (9, 19, 20, 21, 22, 23, 24, 25, 26)]
     sorts = ["SortType=0", "SortType=1&SortAggregation=5", "SortType=2&SortAggregation=5",
              "SortType=3", "SortType=4", "SortType=5"]
-    return [f"{c}&{s}" for c in cats for s in sorts]
+    qs = [f"{c}&{s}" for c in cats for s in sorts]
+    # Roblox's own limited list, so the bot knows every old limited even if Rolimons is blocked
+    qs += [f"Category=1&SalesTypeFilter=2&{s}" for s in sorts]
+    return qs
 
 
 SWEEP_QUERIES = build_sweep_queries()
@@ -499,6 +513,12 @@ def load_state():
     s.setdefault("spawn_seen", {})       # topic id -> "big" / "small" / "no"
     s.setdefault("spawn_last", 0)
     s.setdefault("welcomed", False)
+    s.setdefault("coll_seen", [])        # keys seen in the backup limited feed
+    s.setdefault("coll_seeded", False)
+    s.setdefault("health", {})           # source -> {"fails": n, "warned": bool, "err": str}
+    s.setdefault("update_last", 0)
+    s.setdefault("daily_last", 0)
+    s.setdefault("version_announced", "")
     return s
 
 
@@ -663,6 +683,45 @@ class Watcher:
         for d in (HTTP.get(TOP_SELLERS_FEED) or {}).get("data") or []:
             self.observe(d, "top")
 
+    def check_collectibles(self):
+        """Backup limited detector (doesn't need Rolimons).
+        Today's top-selling Roblox limiteds - anything here we didn't already
+        know was limited just went limited."""
+        data = (HTTP.get(COLLECTIBLES_FEED) or {}).get("data") or []
+        seen = set(self.s["coll_seen"])
+        rol = set(self.s["rolimons_ids"])
+        if not self.s["coll_seeded"]:
+            # first look: remember what's there without alerting, except items
+            # Rolimons didn't have when we started (those went limited since).
+            for d in data:
+                key = key_of(d)
+                seen.add(key)
+                if (is_roblox(d) and is_limited(d) and self.s["rolimons_seeded"]
+                        and str(d.get("id")) not in rol and key not in self.alerted_limited
+                        and d.get("itemType", "Asset") == "Asset"):
+                    self.alert_limited(key, d, was_known=True)
+            self.s["coll_seen"] = sorted(seen)
+            self.s["coll_seeded"] = True
+            log(f"Backup limited feed: remembered {len(data)} items")
+            return
+        for d in data:
+            key = key_of(d)
+            if key in seen:
+                continue
+            seen.add(key)
+            if not (is_roblox(d) and is_limited(d)) or key in self.alerted_limited:
+                continue
+            known_limited = (self.idx.get(key) or {}).get("l")
+            in_rolimons_before = str(d.get("id")) in rol
+            if known_limited or in_rolimons_before:
+                continue   # an old limited that's just selling well today
+            if not self.s["rolimons_seeded"] and key not in self.idx and not self.s["sweep"].get("lim_passes"):
+                continue   # can't tell old from new until the catalog is learned
+            self.alert_limited(key, d, was_known=True)
+            self.idx.setdefault(key, {})
+            self.idx[key].update({"s": is_on_sale(d), "l": True, "n": d.get("name")})
+        self.s["coll_seen"] = sorted(seen)
+
     def check_rolimons(self):
         data = HTTP.get(ROLIMONS_URL, gap=30) or {}
         ids = list((data.get("items") or {}).keys())
@@ -695,6 +754,7 @@ class Watcher:
         if sw["q"] >= len(SWEEP_QUERIES):
             sw["q"] = 0
             sw["passes"] += 1
+            sw["lim_passes"] = sw.get("lim_passes", 0) + 1   # passes that included Roblox's limited list
             log(f"Discovery pass {sw['passes']} done: tracking {len(self.idx)} Roblox items")
 
     def sweep_step(self):
@@ -804,20 +864,102 @@ class Watcher:
                                                  "footer": {"text": "Roblox DevForum - Announcements"}}]})
 
     # ---- main loop ----
-    def run_task(self, name, fn):
+    def run_task(self, name, fn, watch=False):
         try:
             fn()
+            ok, err = True, ""
         except Exception as e:
             log(f"{name} error: {e}")
+            ok, err = False, str(e)[:200]
+        if watch:
+            self.health_mark(name, ok, err)
+
+    def health_mark(self, name, ok, err):
+        h = self.s["health"].setdefault(name, {"fails": 0, "warned": False, "err": ""})
+        if ok:
+            if h["warned"]:
+                send_discord(HEALTH_WEBHOOK, {"username": "Bot Health", "embeds": [{
+                    "description": f"✅ **{name}** is working again.", "color": 0x2ECC71}]})
+            h.update(fails=0, warned=False, err="")
+            return
+        h["fails"] += 1
+        h["err"] = err
+        if h["fails"] >= FAILS_BEFORE_WARNING and not h["warned"]:
+            h["warned"] = True
+            send_discord(HEALTH_WEBHOOK, {"username": "Bot Health", "embeds": [{
+                "title": f"⚠️ Can't reach {name}",
+                "description": (f"The bot has failed to check **{name}** {h['fails']} times in a row.\n"
+                                f"Error: `{err}`\nOther checks keep running. "
+                                "You'll get a ✅ message when it works again."),
+                "color": 0xF39C12}]})
+
+    def health_text(self):
+        lines = []
+        for name in ("newest uploads", "Rolimons limiteds", "top sellers",
+                     "backup limited feed", "Roblox announcements"):
+            h = self.s["health"].get(name)
+            if not h:
+                lines.append(f"⏳ {name}: not checked yet")
+            elif h["fails"]:
+                lines.append(f"⚠️ {name}: failing ({h['err'][:80]})")
+            else:
+                lines.append(f"✅ {name}: OK")
+        sw = self.s["sweep"]
+        lines.append(f"📦 Tracking **{len(self.idx)}** Roblox items "
+                     f"({sw['passes']} full catalog passes done)")
+        lines.append(f"💎 Knows **{len(self.s['rolimons_ids'])}** limiteds from Rolimons")
+        return "\n".join(lines)
+
+    def post_status(self, title):
+        send_discord(HEALTH_WEBHOOK, {"username": "Bot Health", "embeds": [{
+            "title": title, "description": self.health_text(), "color": 0x3498DB,
+            "footer": {"text": f"version {VERSION}"}}]})
+
+    # ---- self-update (so fixes reach the server within an hour) ----
+    def self_update(self):
+        try:
+            req = urllib.request.Request(SELF_UPDATE_URL + f"?t={int(time.time())}", headers=HEADERS)
+            with urllib.request.urlopen(req, timeout=30) as r:
+                new = r.read().decode("utf-8")
+        except Exception as e:
+            log(f"self-update: download failed {e}")
+            return
+        here = os.path.abspath(__file__)
+        try:
+            cur = open(here, encoding="utf-8").read()
+        except Exception:
+            cur = ""
+        if new == cur or "class Watcher" not in new:
+            return
+        try:
+            compile(new, "roblox_watcher.py", "exec")
+        except SyntaxError as e:
+            log(f"self-update: new version has an error, skipping ({e})")
+            return
+        target = os.path.join(os.path.dirname(os.path.abspath(STATE_FILE)), "roblox_watcher_live.py")
+        with open(target + ".tmp", "w", encoding="utf-8") as f:
+            f.write(new)
+        os.replace(target + ".tmp", target)
+        save_state(self.s)
+        log("self-update: restarting into the new version")
+        os.execv(sys.executable, [sys.executable, "-u", target])
 
     def loop_once(self):
         start = time.time()
-        self.run_task("newest", self.check_newest)
-        self.run_task("rolimons", self.check_rolimons)
-        self.run_task("top sellers", self.check_top_sellers)
+        self.run_task("newest uploads", self.check_newest, watch=True)
+        self.run_task("Rolimons limiteds", self.check_rolimons, watch=True)
+        self.run_task("top sellers", self.check_top_sellers, watch=True)
+        self.run_task("backup limited feed", self.check_collectibles, watch=True)
         if time.time() - self.s["spawn_last"] >= SPAWN_EVERY_MINUTES * 60:
-            self.s["spawn_last"] = time.time()
-            self.run_task("spawn", self.check_spawn)
+            # line up with the top of the hour so the time doesn't drift
+            self.s["spawn_last"] = (time.time() // 3600) * 3600
+            self.run_task("Roblox announcements", self.check_spawn, watch=True)
+        if time.time() - self.s["daily_last"] >= 24 * 3600:
+            self.s["daily_last"] = time.time()
+            self.run_task("daily status", lambda: self.post_status("🟢 Daily check: bots are running"))
+        if time.time() - self.s["update_last"] >= UPDATE_EVERY_MINUTES * 60:
+            self.s["update_last"] = time.time()
+            self.run_task("self-update", self.self_update)
         # fill the rest of the minute with background work
         budget = LOOP_SECONDS - 8
         n = 0
@@ -851,7 +993,14 @@ def main():
                                          "content": "✅ Spawn effect watcher is online."})
         state["welcomed"] = True
         save_state(state)
-    log("Roblox Watcher running")
+    if state.get("version_announced") != VERSION:
+        state["version_announced"] = VERSION
+        state["daily_last"] = time.time()
+        save_state(state)
+        # do one round first so the status shows real results
+        w.loop_once()
+        w.run_task("status", lambda: w.post_status("🔄 Bots updated - health check"))
+    log(f"Roblox Watcher running ({VERSION})")
     while True:
         w.loop_once()
 

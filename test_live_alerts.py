@@ -22,7 +22,7 @@ import roblox_watcher as W  # noqa: E402
 
 BACK_ON_SALE_IDS = [100981923, 136776051, 1241181117]  # Candy Cane Antlers, Snowman Santa, Crown of Festive Lights
 OFFSALE_TEST_ID = 136776051                             # Snowman Santa
-LIMITED_ID = 189963816                                  # Festive Sword Valkyrie
+LIMITED_ID = 1241181117                                 # Crown of Festive Lights
 ONLY_LIMITED = True     # True = send just the limited test alert
 
 TEST_NOTE = "\n\n🧪 *This is only a TEST of your bot - not a real drop.*"
@@ -30,6 +30,8 @@ _real_item_alert = W.item_alert
 
 
 def test_item_alert(webhook, key, d, prefix, desc, color, ping):
+    if ONLY_LIMITED and key != f"Asset:{LIMITED_ID}":
+        return   # the test only talks about the test item
     _real_item_alert(webhook, key, d, "🧪 TEST: " + prefix, desc + TEST_NOTE, color, "")
 
 
@@ -66,29 +68,21 @@ if d and key in w.onsale_since and not ONLY_LIMITED:
     w.observe(gone, "status")
     sent.append(f"Went offsale: {d.get('name')}")
 
-# 3. limited - run the real backup detector (today's top-selling Roblox limiteds)
+# 3. limited - replay what happened today: the item was ON SALE (not limited),
+# then went offsale and turned limited. Run the bot's real on-sale list check.
 key = f"Asset:{LIMITED_ID}"
 d = details.get(key)
-feed = (W.HTTP.get(W.COLLECTIBLES_FEED) or {}).get("data") or []
-in_feed = any(W.key_of(x) == key for x in feed)
-print(f"{key} in today's top-selling limiteds feed: {in_feed}")
-if in_feed:
-    # pretend the bot had looked at the feed before it went limited
-    state["coll_seeded"] = True
-    state["coll_seen"] = [W.key_of(x) for x in feed if W.key_of(x) != key]
-    state["rolimons_seeded"] = False     # act like Rolimons is blocked
-    state["sweep"]["lim_passes"] = 1
-    w.idx[key] = {"s": False, "l": False, "n": d.get("name") if d else ""}
-    before = len(w.alerted_limited)
-    w.check_collectibles()
-    if len(w.alerted_limited) > before:
-        sent.append(f"Limited (backup detector, no Rolimons): {d.get('name') if d else key}")
-elif d and W.is_limited(d):
-    w.idx[key] = {"s": False, "l": False, "n": d.get("name")}  # pretend it wasn't limited
-    w.observe(d, "status")
-    sent.append(f"Limited: {d.get('name')}")
+if d and W.is_limited(d) and not W.is_on_sale(d):
+    live = w.fetch_all(W.ONSALE_LIST)
+    print(f"on-sale list right now: {len(live or [])} Roblox items")
+    state["onsale_set"] = sorted(set(live or []) | {key})   # last check: it was on sale
+    w.idx[key] = {"s": True, "l": False, "n": d.get("name")}
+    w.s["onsale_seen"][key] = W.time.time() - 2 * 86400     # seen on sale 2 days ago
+    w.check_onsale_list()
+    if key in w.alerted_limited:
+        sent.append(f"Went offsale + went LIMITED: {d.get('name')}")
 else:
-    print("Festive Sword Valkyrie not found as limited")
+    print("Crown of Festive Lights is not offsale + limited right now")
 
 # 4. new upload
 newest = (W.HTTP.get(W.NEWEST_FEED) or {}).get("data") or []

@@ -71,6 +71,10 @@ COLLECTIBLES_FEED = (CATALOG + "/v1/search/items/details?Category=1&CreatorType=
 # every Roblox item that's on sale right now (about 1000) - re-read every ~2 minutes
 ONSALE_LIST = (CATALOG + "/v1/search/items?Category=1&CreatorType=User&CreatorTargetId=1"
                "&Limit=120&SortType=3")
+# Roblox search stops at 1000 results, so read the list cheapest-first AND priciest-first:
+# together they cover everything on sale (up to 2000 items)
+ONSALE_LISTS = [CATALOG + "/v1/search/items?Category=1&CreatorType=User&CreatorTargetId=1"
+                f"&Limit=120&SortType={st}" for st in (4, 5)]
 ONSALE_EVERY_LOOPS = 2
 
 
@@ -90,7 +94,7 @@ SELF_UPDATE_URL = os.environ.get(
 UPDATE_EVERY_MINUTES = int(os.environ.get("UPDATE_EVERY_MINUTES", "60"))
 HEALTH_WEBHOOK = (os.environ.get("HEALTH_WEBHOOK") or "").strip() or LIMITED_WEBHOOK
 FAILS_BEFORE_WARNING = 5      # a source must fail this many loops in a row
-VERSION = "2026-12-25d separate spawn channel"
+VERSION = "2026-12-25e back-on-sale only if known offsale"
 ANNOUNCEMENTS_URL = "https://devforum.roblox.com/c/updates/announcements/36.json"
 TOPIC_URL = "https://devforum.roblox.com/t/{id}.json"
 
@@ -610,9 +614,6 @@ class Watcher:
             recent = created_recently(d)
             if known_ok and recent:
                 self.alert_new_item(key, d)
-            elif source == "top" and self.index_ready and sale and not lim:
-                # an old item we never saw is suddenly a top seller: it's back on sale
-                self.alert_back_on_sale(key, d)
             # a brand-new item that's limited from the start is a new release (it gets a
             # new-item alert), not an item that "went limited" - no limited alert
             return
@@ -761,7 +762,7 @@ class Watcher:
         return now_utc() - created > timedelta(days=30)
 
     # ---- the full on-sale list: exact back-on-sale / offsale detection ----
-    def fetch_all(self, base, max_pages=20):
+    def fetch_all(self, base, max_pages=20, partial_ok=False):
         keys, cur = [], ""
         for _ in range(max_pages):
             url = base + ("&Cursor=" + urllib.parse.quote(cur) if cur else "")
@@ -770,7 +771,7 @@ class Watcher:
             cur = res.get("nextPageCursor") or ""
             if not cur:
                 return keys
-        return None
+        return keys if partial_ok else None
 
     def details_for(self, keys):
         keys = list(keys)
@@ -789,20 +790,24 @@ class Watcher:
         e["t"] = int(time.time())
 
     def check_onsale_list(self):
-        keys = self.fetch_all(ONSALE_LIST)
-        if keys is None or len(keys) < 100:
-            raise RuntimeError(f"on-sale list incomplete ({'too long' if keys is None else len(keys)})")
-        now_set = set(keys)
+        now_set = set()
+        for base in ONSALE_LISTS:
+            # Roblox stops at ~1000 per list - the other sort covers the rest
+            now_set |= set(self.fetch_all(base, max_pages=9, partial_ok=True) or [])
+        if len(now_set) < 100:
+            raise RuntimeError(f"on-sale list incomplete ({len(now_set)} items)")
         prev = self.s.get("onsale_set")
-        if prev is None:
+        if prev is None or "onsale_ever" not in self.s:
             # first look: remember everything on sale right now, no alerts
             for d in self.details_for(now_set):
                 k = key_of(d)
                 self.remember(k, d)
                 self.s["onsale_seen"].setdefault(k, time.time())
             self.s["onsale_set"] = sorted(now_set)
+            self.s["onsale_ever"] = sorted(now_set)
             log(f"On-sale list: remembered {len(now_set)} Roblox items on sale")
             return
+        ever = set(self.s["onsale_ever"])
         prev = set(prev)
         appeared, gone = now_set - prev, prev - now_set
         # Roblox's search can lag a minute: only trust the item's own details
@@ -811,13 +816,16 @@ class Watcher:
             if not is_roblox(d) or not is_on_sale(d):
                 now_set.discard(k)
                 continue
-            if k in self.onsale_since:          # already announced as on sale
-                self.remember(k, d)
+            old = self.idx.get(k) or {}
+            if k in self.onsale_since or old.get("s") is True:
+                self.remember(k, d)             # already on sale - Roblox's search just shuffled
                 continue
             if k not in self.s["alerted_new"] and created_recently(d):
                 self.alert_new_item(k, d)
+            elif old.get("s") is False or k not in ever:
+                self.alert_back_on_sale(k, d)   # offsale before, on sale now
             else:
-                self.alert_back_on_sale(k, d)
+                log(f"On-sale list: {k} {d.get('name')} was already on sale, no alert")
             self.remember(k, d)
         for d in self.details_for(gone):
             k = key_of(d)
@@ -826,12 +834,14 @@ class Watcher:
                 continue
             old = self.idx.get(k) or {}
             was_limited = old.get("l")
-            if old.get("s") is not False:       # not already reported by another check
+            if old.get("s") is True:            # we knew it was on sale, and it's gone now
                 self.alert_went_offsale(k, d)
             if is_limited(d) and was_limited is False and k not in self.alerted_limited:
                 self.alert_limited(k, d, was_known=True)
             self.remember(k, d)
+            ever.discard(k)                     # really offsale now
         self.s["onsale_set"] = sorted(now_set)
+        self.s["onsale_ever"] = sorted(ever | now_set)
 
     # ---- the full limited list: catches offsale items that turn limited ----
     def limited_list_step(self):

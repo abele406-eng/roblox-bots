@@ -94,7 +94,7 @@ SELF_UPDATE_URL = os.environ.get(
 UPDATE_EVERY_MINUTES = int(os.environ.get("UPDATE_EVERY_MINUTES", "60"))
 HEALTH_WEBHOOK = (os.environ.get("HEALTH_WEBHOOK") or "").strip() or LIMITED_WEBHOOK
 FAILS_BEFORE_WARNING = 5      # a source must fail this many loops in a row
-VERSION = "2026-12-25e back-on-sale only if known offsale"
+VERSION = "2026-12-26 back-on-sale only if seen offsale"
 ANNOUNCEMENTS_URL = "https://devforum.roblox.com/c/updates/announcements/36.json"
 TOPIC_URL = "https://devforum.roblox.com/t/{id}.json"
 
@@ -822,10 +822,11 @@ class Watcher:
                 continue
             if k not in self.s["alerted_new"] and created_recently(d):
                 self.alert_new_item(k, d)
-            elif old.get("s") is False or k not in ever:
-                self.alert_back_on_sale(k, d)   # offsale before, on sale now
+            elif old.get("s") is False:
+                self.alert_back_on_sale(k, d)   # we READ it as offsale before - it really came back
             else:
-                log(f"On-sale list: {k} {d.get('name')} was already on sale, no alert")
+                # never seen offsale: Roblox's search just hadn't shown it before
+                log(f"On-sale list: {k} {d.get('name')} - not known to be offsale, no alert")
             self.remember(k, d)
         for d in self.details_for(gone):
             k = key_of(d)
